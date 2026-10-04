@@ -254,11 +254,16 @@ object App {
 
     private fun opened() {
         hasVault = true // open now, whatever the last check said (a vault just created was "none" before)
+        refreshed()
+        screen = Screen.Vault
+        if (System.currentTimeMillis() - prefs.getLong("updateCheckedAt", 0) > 24 * 3600_000L) checkUpdate(manual = false)
+    }
+
+    /** The vault's data after a sync; leaves the screen alone (a sync can finish while Pair or a sheet is up). */
+    private fun refreshed() {
         items = vault!!.credentials()
         entryAlg = vault!!.entryCipher()
         showStatus()
-        screen = Screen.Vault
-        if (System.currentTimeMillis() - prefs.getLong("updateCheckedAt", 0) > 24 * 3600_000L) checkUpdate(manual = false)
     }
 
     /** Off the vault's worker: GitHub can be slow, and a vault call shouldn't wait behind it. */
@@ -564,7 +569,7 @@ object App {
         syncing = true
         run {
             vault!!.sync()
-            opened()
+            refreshed()
         }
     }
 

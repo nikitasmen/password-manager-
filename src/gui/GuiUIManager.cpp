@@ -1058,7 +1058,7 @@ void GuiUIManager::showMessage(const std::string& title, const std::string& mess
     if (!isError && vaultWin_) return flash(message);
     fl_message_title(title.c_str());
     if (isError)
-        fl_alert("%s", message.c_str());
+        fl_alert("%s", literal(message).c_str());
     else
-        fl_message("%s", message.c_str());
+        fl_message("%s", literal(message).c_str());
 }

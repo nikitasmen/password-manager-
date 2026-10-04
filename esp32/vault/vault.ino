@@ -19,6 +19,7 @@
 // PIN unlock (/pin): the client keeps the vault key wrapped with HMAC(secret, proof), proof being a slow hash of the
 // PIN; the board holds `secret` and releases it only for the right proof (verifier = SHA-256 of the proof's hex).
 // PIN_TRIES wrong proofs delete the record, and so does a wrong one the board fails to count: no free guesses.
+#include <algorithm>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <ArduinoJson.h>
@@ -619,6 +620,10 @@ esp_err_t hRevoke(httpd_req_t* r) {
 
 // ---- PIN unlock ----
 
+// PINs whose record couldn't be deleted (flash full): refused until the device sets a new one, so a remove that
+// failed doesn't turn into unlimited guesses
+std::vector<String> deadPins;
+
 // PUT /pin {verifier}: (re)sets this device's PIN; replies with the new secret
 esp_err_t hSetPin(httpd_req_t* r) {
     std::lock_guard<std::mutex> g(mtx);
@@ -635,8 +640,15 @@ esp_err_t hSetPin(httpd_req_t* r) {
     String out;
     serializeJson(rec, out);
     if (!writeFile(String("/pin/") + who, out)) return fail(r, "500 Internal Server Error", "write failed");
+    deadPins.erase(std::remove(deadPins.begin(), deadPins.end(), String(who)), deadPins.end());
     showEvent(who, "PIN set", "", "saved");
     return sendJson(r, "200 OK", "{\"secret\":\"" + rec["secret"].as<String>() + "\"}");
+}
+
+esp_err_t pinGone(httpd_req_t* r, const char* who, const String& path, const char* why) {  // mtx held
+    if (!LittleFS.remove(path) && LittleFS.exists(path)) deadPins.push_back(who);
+    showEvent(who, "wrong PIN", "PIN removed", "use password");
+    return sendJson(r, "410 Gone", String("{\"error\":\"") + why + "; the PIN was removed\",\"left\":0}");
 }
 
 // POST /pin {proof}: the secret for the right proof; a wrong one counts, and the last allowed one deletes the PIN
@@ -647,6 +659,8 @@ esp_err_t hTryPin(httpd_req_t* r) {
     if (!who) return ESP_OK;
     if (!validHex(in["proof"], 64)) return fail(r, "400 Bad Request", "need {proof: 64 hex}");
     const String path = String("/pin/") + who;
+    if (std::find(deadPins.begin(), deadPins.end(), who) != deadPins.end())
+        return sendJson(r, "410 Gone", "{\"error\":\"the PIN was removed\",\"left\":0}");
     String raw = readFile(path);
     if (!raw.length() || deserializeJson(rec, raw)) return fail(r, "404 Not Found", "no PIN set");
     const char* proof = in["proof"];
@@ -662,19 +676,12 @@ esp_err_t hTryPin(httpd_req_t* r) {
     }
     int fails = rec["fails"].as<int>() + 1;
     // counted in flash before replying: cutting the power doesn't give extra tries
-    if (fails >= PIN_TRIES) {
-        LittleFS.remove(path);
-        showEvent(who, "wrong PIN", "PIN removed", "use password");
-        return sendJson(r, "410 Gone", "{\"error\":\"too many wrong PINs; the PIN was removed\",\"left\":0}");
-    }
+    if (fails >= PIN_TRIES) return pinGone(r, who, path, "too many wrong PINs");
     rec["fails"] = fails;
     String out;
     serializeJson(rec, out);
-    if (!writeFile(path, out)) {  // fail closed: an uncounted wrong try would be a free guess (e.g. flash filled up)
-        LittleFS.remove(path);
-        showEvent(who, "wrong PIN", "PIN removed", "use password");
-        return sendJson(r, "410 Gone", "{\"error\":\"the board couldn't count the try; the PIN was removed\",\"left\":0}");
-    }
+    if (!writeFile(path, out))  // fail closed: an uncounted wrong try would be a free guess (e.g. flash filled up)
+        return pinGone(r, who, path, "the board couldn't count the try");
     showEvent(who, "wrong PIN", String(PIN_TRIES - fails) + " tries left", "");
     return sendJson(r, "403 Forbidden", "{\"error\":\"wrong PIN\",\"left\":" + String(PIN_TRIES - fails) + "}");
 }

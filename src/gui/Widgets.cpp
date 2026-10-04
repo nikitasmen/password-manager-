@@ -59,7 +59,7 @@ void EntryList::item_draw(void* item, int x, int y, int w, int h) const {
     }
     fl_font(selected ? theme::kSansBold : theme::kSans, theme::kValue);
     fl_color(theme::ink());
-    fl_draw(item_text(item), x + 16, y, w - 20, h, FL_ALIGN_LEFT | FL_ALIGN_CLIP);
+    fl_draw(item_text(item), x + 16, y, w - 20, h, FL_ALIGN_LEFT | FL_ALIGN_CLIP, nullptr, 0);  // 0: "@" is text
 }
 
 void QrBox::setText(const std::string& text) {

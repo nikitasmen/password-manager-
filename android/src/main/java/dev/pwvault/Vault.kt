@@ -66,7 +66,8 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
     @Synchronized fun create(password: String, iterations: Int = DEFAULT_ITERATIONS) {
         check(!exists()) { "a vault already exists" }
         val (meta, vaultKey) = createMeta(password, Alg.AES, iterations)
-        local.putMeta(meta, 0)
+        // Another device's vault can land meanwhile: entries sealed under our key would be lost
+        if (!local.putMeta(meta, 0)) { vaultKey.fill(0); error("a vault already exists") }
         useKey(vaultKey)
         sync()
     }

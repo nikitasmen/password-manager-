@@ -73,6 +73,8 @@ jobs:
         run: |
           # The parts, never vault.ino.merged.bin: that's a full 4 MB image and would wipe the vault (LittleFS) and
           # the saved Wi-Fi (NVS). Offsets are those of the default partition table.
+          # new_install_prompt_erase must stay true: false makes ESP Web Tools erase every board without Improv Serial
+          # (this one) on each install, vault included; true asks, and the page says never to tick it.
           mkdir site
           cp esp32/flash/index.html site/
           cp out/vault.ino.bootloader.bin site/bootloader.bin
@@ -83,7 +85,7 @@ jobs:
           {
             "name": "pwvault board",
             "version": "$TAG",
-            "new_install_prompt_erase": false,
+            "new_install_prompt_erase": true,
             "builds": [{
               "chipFamily": "ESP32",
               "parts": [

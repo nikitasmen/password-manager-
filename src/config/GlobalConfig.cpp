@@ -60,6 +60,7 @@ void ConfigManager::resolvePaths() {
 
 bool ConfigManager::loadConfig(const std::string& configPath) {
     configFile_ = configPath;
+    unreadable_ = false;
     std::ifstream file(configPath);
     if (!file.is_open()) {
         std::error_code ec;
@@ -68,6 +69,7 @@ bool ConfigManager::loadConfig(const std::string& configPath) {
             std::cerr << "Cannot read " << configPath << ": permission denied.\n"
                       << "It is probably owned by root (created by running something with sudo). Fix it with:\n"
                       << "  sudo chown $USER " << configPath << "\n";
+            unreadable_ = true;
             resolvePaths();
             return false;
         }
@@ -188,7 +190,17 @@ bool ConfigManager::saveConfig(const std::string& configPath) {
     std::filesystem::create_directories(std::filesystem::path(configPath).parent_path(), dirErr);
     std::filesystem::permissions(std::filesystem::path(configPath).parent_path(), std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace, dirErr);
-    std::ofstream file(configPath);
+    if (unreadable_ && configPath == configFile_) {  // config_ holds defaults, not what's in the file
+        std::cerr << "Not saving " << configPath << ": it couldn't be read, and saving would replace it.\n";
+        return false;
+    }
+    // A temp file renamed over the config, so a crash or a full disk never leaves half a config (a lost
+    // localCopy=false would start writing the vault to this machine). Owner-only: it names this device's key.
+    const std::string tmp = configPath + ".tmp";
+    std::ofstream file(tmp, std::ios::trunc);
+    std::error_code ec;
+    std::filesystem::permissions(tmp, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::replace, ec);
     if (!file.is_open()) {
         std::cerr << "Failed to create config file: " << configPath << std::endl;
         return false;
@@ -231,10 +243,12 @@ bool ConfigManager::saveConfig(const std::string& configPath) {
     file << "updateCheckIntervalDays=" << config_.updateCheckIntervalDays << "\n";
 
     file.close();
-    // Owner-only: it points at this device's private key for the ESP32
-    std::error_code ec;
-    std::filesystem::permissions(configPath, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
-                                 std::filesystem::perm_options::replace, ec);
+    if (file) std::filesystem::rename(tmp, configPath, ec);
+    if (!file || ec) {
+        std::cerr << "Failed to write config file: " << configPath << std::endl;
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
     return true;
 }
 

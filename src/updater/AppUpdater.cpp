@@ -8,6 +8,7 @@
 #include <random>
 #include <regex>
 #include <sstream>
+#include <stdexcept>
 
 #include "../config/GlobalConfig.h"
 #include "../include/nlohmann/json.hpp"
@@ -96,28 +97,14 @@ std::string createUniqueDirectory(const std::string& prefix) {
 
     std::string uniqueDir = tempDir + prefix + "_" + generateUniqueId();
 
-    try {
-        fs::path dirPath(uniqueDir);
-        std::error_code ec;
-
-        // Create directory with proper error handling
-        if (fs::create_directories(dirPath, ec)) {
-            return uniqueDir;
-        } else if (ec) {
-            std::cerr << "Warning: Could not create temp directory: " << uniqueDir << " (Error: " << ec.message() << ")"
-                      << std::endl;
-        } else {
-            // Directory already exists, which is fine for our use case
-            return uniqueDir;
-        }
-    } catch (const fs::filesystem_error& e) {
-        std::cerr << "Filesystem error creating directory: " << e.what() << std::endl;
-    } catch (const std::exception& e) {
-        std::cerr << "Error creating directory: " << e.what() << std::endl;
+    // Only a folder we just made: the caller remove_all()s it afterwards, so never hand back the temp root or a
+    // folder that already existed (someone else's, or a planted symlink).
+    std::error_code ec;
+    if (!fs::create_directory(uniqueDir, ec)) {
+        throw std::runtime_error("couldn't create a temporary folder in " + tempDir +
+                                 (ec ? " (" + ec.message() + ")" : " (it already exists)"));
     }
-
-    // Fallback to system temp directory
-    return tempDir;
+    return uniqueDir;
 }
 
 std::string createUniqueFilePath(const std::string& prefix, const std::string& extension = "") {

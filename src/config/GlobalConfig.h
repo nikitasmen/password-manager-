@@ -104,6 +104,7 @@ class ConfigManager {
     void resolvePaths();
     AppConfig config_;
     std::string configFile_;  // the file loadConfig() read; relative paths in it resolve against its folder
+    bool unreadable_ = false;  // loadConfig() found the file but couldn't read it: saving would replace it with defaults
 };
 
 

@@ -66,7 +66,10 @@ void VaultService::create(const std::string& masterPassword, CipherAlg alg, int 
     if (exists()) throw std::runtime_error("a vault already exists");
     std::string key;
     VaultMeta meta = vaultformat::createMeta(masterPassword, alg, key, kdfIterations);
-    local_->putMeta(meta, 0);
+    if (!local_->putMeta(meta, 0)) {  // another device's vault landed meanwhile: ours would seal under a lost key
+        vaultcrypto::wipe(key);
+        throw std::runtime_error("a vault already exists");
+    }
     lock();
     vaultKey_ = std::move(key);
     reindex();
