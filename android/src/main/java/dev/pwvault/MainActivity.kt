@@ -963,6 +963,8 @@ private fun ColumnScope.VaultScreen() {
 @Composable
 private fun SettingsSheet(close: () -> Unit, pin: () -> Unit, fingerprint: () -> Unit, host: (PhoneHost) -> Unit) {
     val ctx = LocalContext.current
+    // Show the host's settings (entry_alg), not the copy from the last sync, and push any change that didn't reach it
+    LaunchedEffect(Unit) { if (App.hasBoard && !App.busy) App.syncNow() }
     Sheet(close) { Column(Modifier.verticalScroll(rememberScrollState())) { // taller than a small phone
         Text("Settings", color = palette.ink, style = MaterialTheme.typography.headlineSmall)
 

@@ -9,7 +9,7 @@ A C++17 password manager with a desktop GUI (FLTK) and a terminal UI, that keeps
       ├─ ICipher: AES-256-GCM | ChaCha20-Poly1305
       └─ IVaultStore ─┬─ LocalFileStore   data/vault.json (works offline)
                       └─ EspStore ────────────HTTPS──────▶ ESP32: stores encrypted records, knows no keys
-                                                            OLED: clock + "laptop wants github / user nik"
+                                                            OLED: stats + "laptop wants github / user nik"
 ```
 
 ## How it works
@@ -58,7 +58,7 @@ Tested on an ESP32-D0WD with a 128×64 SSD1306 OLED (I2C, SDA 21 / SCL 22, addre
    ```
    Flashing writes only the firmware: the vault, paired devices and saved Wi-Fi stay.
    **Boards set up before the web flasher existed** keep their server cert in the firmware (`cert.h`), not in storage. Do their first update from source, with `cert.h` present, so the board copies the cert into storage. A web-flasher build makes a new cert instead, and every device must then pair again (`pki.sh pair --force`).
-2. **Wi-Fi:** the OLED shows **wifi setup** and a QR code. Scan it with a phone camera to join the board's hotspot (`pwvault-ap`, a random password shown on the screen); the setup page opens, or go to `http://192.168.4.1`. Pick your network (the ESP32 only supports **2.4 GHz**). The board then shows the clock and its IP. It opens this setup again whenever it can't reach its saved network for 30 seconds after starting.
+2. **Wi-Fi:** the OLED shows **wifi setup** and a QR code. Scan it with a phone camera to join the board's hotspot (`pwvault-ap`, a random password shown on the screen); the setup page opens, or go to `http://192.168.4.1`. Pick your network (the ESP32 only supports **2.4 GHz**). Or, in the Android app's pair screen, tap **Set up its Wi-Fi** and scan the same QR: the app joins the hotspot itself and lists the networks the board sees. The board then shows its stats (CPU, RAM, flash) and its IP. It opens this setup again whenever it can't reach its saved network for 30 seconds after starting.
    On first boot the board makes its own device CA and TLS server cert, which never leave it; devices receive the server cert when they pair.
 3. **Fixed IP:** set up a DHCP reservation for the board in your router, so its address doesn't change.
 4. **Pair each device**, the first one included (see below). Pairing puts the certificate files where the app looks by default and sets `espHost`.
