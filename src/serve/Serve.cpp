@@ -46,6 +46,18 @@ using Clock = std::chrono::steady_clock;
 using httplib::Request;
 using httplib::Response;
 
+// §9: pairing is for the host's own network. Loopback, RFC 1918, link-local and CGNAT (100.64/10, which VPNs such
+// as Tailscale use); anything else is the internet reaching this port, which must not even close pairing.
+bool privateSource(const std::string& addr) {
+    in_addr a{};
+    if (inet_pton(AF_INET, addr.c_str(), &a) != 1)
+        return false;  // the servers bind 0.0.0.0, IPv4 only
+    uint32_t ip = ntohl(a.s_addr);
+    auto in = [ip](uint32_t net, int bits) { return (ip >> (32 - bits)) == (net >> (32 - bits)); };
+    return in(0x7F000000, 8) || in(0x0A000000, 8) || in(0xAC100000, 12) || in(0xC0A80000, 16) || in(0xA9FE0000, 16) ||
+           in(0x64400000, 10);
+}
+
 using Bignum = Owned<BIGNUM, BN_free>;
 
 void writePrivate(const std::string& path, const std::string& content) {  // mode 600, atomically
@@ -526,6 +538,8 @@ class Host {
         pair_->set_exception_handler(
             [](const Request&, Response& res, std::exception_ptr) { refuse(res, 400, "bad request"); });
         pair_->Post("/pair", [this](const Request& req, Response& res) {
+            if (!privateSource(req.remote_addr))
+                return refuse(res, 403, "pairing is only for this host's own network");
             std::string code;
             {
                 std::lock_guard<std::mutex> l(pm_);

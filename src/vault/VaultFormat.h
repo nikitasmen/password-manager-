@@ -12,6 +12,7 @@
 #include "Crypto.h"
 
 constexpr int kDefaultKdfIterations = 600000;
+constexpr int kFormatVersion = 1;  // §3 meta.v: the newest vault format this build reads and writes
 
 struct VaultMeta {
     int v = 1;
@@ -57,6 +58,12 @@ namespace vaultformat {
 
 // §5: does `in` replace `cur`?
 bool isNewer(const EntryRecord& in, const EntryRecord& cur);
+
+// §5: `updated` more than 24 h ahead of this machine's clock; stores skip such records.
+bool fromTheFuture(const EntryRecord& in);
+
+// §3: throws for a vault format this build doesn't implement (its records would be wrong ones).
+void requireKnownFormat(const VaultMeta& meta);
 
 // §3. Returns the new meta; writes the fresh random vault key to `vaultKey`.
 VaultMeta createMeta(const std::string& password,

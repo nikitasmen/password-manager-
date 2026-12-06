@@ -91,6 +91,8 @@ void LocalFileStore::putEntries(const std::vector<EntryRecord>& entries) {
     auto seq = doc["seq"].get<uint64_t>();
     bool changed = false;
     for (EntryRecord e : entries) {
+        if (vaultformat::fromTheFuture(e))
+            continue;
         auto& slot = doc["entries"][e.id];
         if (!slot.is_null() && !vaultformat::isNewer(e, slot.get<EntryRecord>())) continue;
         e.seq = ++seq;

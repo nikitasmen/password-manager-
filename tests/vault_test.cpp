@@ -104,6 +104,14 @@ void testMergeRule(const fs::path& dir) {
     s.putEntries({tie});
     CHECK(s.changesAfter(0).entries.at(0).data == "BBBB");
     CHECK(s.changesAfter(1).entries.size() == 1 && s.changesAfter(2).entries.empty());
+    EntryRecord future = tie;  // §5: dated past the 24 h window, skipped, existing id or new
+    future.updated = INT64_MAX;
+    future.data = "";
+    future.deleted = true;
+    EntryRecord futureNew = future;
+    futureNew.id = "id2";
+    s.putEntries({future, futureNew});
+    CHECK(s.changesAfter(0).seq == 2 && s.changesAfter(0).entries.at(0).data == "BBBB");
 
     CHECK(!s.getMeta());
     VaultMeta m;
@@ -669,6 +677,41 @@ void testHostileHost(const fs::path& dir) {
     std::cout << "hostile host: ok (changed and moved records don't open; a changed key blob doesn't unlock)\n";
 }
 
+// §3 meta.v: a vault in a newer format is never synced into, merged or unlocked: this build would write records the
+// newer clients reject. The host is reported (Error), the local vault keeps working.
+void testNewerFormat(const fs::path& dir) {
+    LocalFileStore host((dir / "v-host.json").string());
+    auto old = makeDevice(dir, "v-old", host);
+    old.vault->create("master", CipherAlg::Aes256Gcm, 1000);
+    old.vault->put({"GitHub", "nik", "pw", CipherAlg::Aes256Gcm});
+    const auto seq = host.changesAfter(0).seq;
+    VaultMeta m = *host.getMeta();
+    m.v = kFormatVersion + 1;  // another device converted the vault
+    m.rev += 1;
+    CHECK(host.putMeta(m, m.rev - 1));
+    old.vault->put({"Mail", "nik", "pw", CipherAlg::Aes256Gcm});  // works locally...
+    CHECK(old.vault->lastSyncStatus() == VaultService::SyncStatus::Error);
+    CHECK(old.vault->hostStatuses().at(0).error.find("update the app") != std::string::npos);
+    CHECK(host.changesAfter(0).seq == seq);  // ...but nothing reached the host
+    CHECK(old.vault->get("Mail").has_value());
+
+    auto fresh = makeDevice(dir, "v-fresh", host);  // a new device doesn't adopt it either
+    CHECK(!fresh.vault->exists());
+    LocalFileStore converted((dir / "v-old.json").string());  // and a local vault in it doesn't unlock
+    VaultMeta lm = *converted.getMeta();
+    lm.v = kFormatVersion + 1;
+    CHECK(converted.putMeta(lm, lm.rev));
+    old.vault->lock();
+    bool refused = false;
+    try {
+        old.vault->unlock("master");
+    } catch (const std::exception& e) {
+        refused = std::string(e.what()).find("update the app") != std::string::npos;
+    }
+    CHECK(refused);
+    std::cout << "newer format: ok (not synced, not adopted, not unlocked)\n";
+}
+
 // Hosts of one role sort by id, so "the" PIN host and the sync order are the same on every start; PIN unlock goes
 // to the host pin.json names; and hosts the startup check found away aren't waited on again by the next sync.
 void testHostOrderAndChecks(const fs::path& dir) {
@@ -746,6 +789,7 @@ int main() {
     testPinOwnership();
     testHostOrderAndChecks(dir);
     testHostileHost(dir);
+    testNewerFormat(dir);
     if (const char* esp = std::getenv("PWVAULT_TEST_ESP")) testEsp(dir, esp);
     if (const char* pair = std::getenv("PWVAULT_TEST_PAIR")) testPair(dir, pair);
     fs::remove_all(dir);

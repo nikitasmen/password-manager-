@@ -80,6 +80,7 @@ bool VaultService::unlock(const std::string& masterPassword) {
     sync();  // pick up password changes and entries from other devices first
     auto meta = local_->getMeta();
     if (!meta) return false;
+    vaultformat::requireKnownFormat(*meta);
     try {
         std::string key = vaultformat::unwrapVaultKey(masterPassword, *meta);
         lock();
@@ -151,7 +152,10 @@ std::optional<Credential> VaultService::get(const std::string& platform) {
 
 int64_t VaultService::nextTimestamp(const std::string& id) const {
     auto it = updatedOf_.find(id);
-    return std::max(nowMs(), it == updatedOf_.end() ? 0 : it->second + 1);  // strictly newer than what we have
+    if (it == updatedOf_.end())
+        return nowMs();
+    // Strictly newer than what we have; saturating, since a record stored before §5's future check may be INT64_MAX
+    return std::max(nowMs(), it->second == INT64_MAX ? it->second : it->second + 1);
 }
 
 void VaultService::put(const Credential& cred) {
@@ -236,6 +240,7 @@ bool VaultService::unlockWithPinKey(const std::string& pinKey, const std::string
     sync();  // like unlock(): pick up entries from other devices first
     auto meta = local_->getMeta();
     if (!meta) return false;
+    vaultformat::requireKnownFormat(*meta);
     try {
         std::string key = makeCipher(CipherAlg::Aes256Gcm)->open(pinKey, blob, kPinAad + meta->vaultId);
         lock();

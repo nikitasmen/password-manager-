@@ -201,6 +201,11 @@ def suite(c, h):
                 {"seq": 5}, "merge: a newer tombstone deletes")
         newest = {e["id"]: e for e in a.call("GET", "/entries?after=0")[1]["entries"]}[f"{1:032x}"]
         c.check(newest["deleted"] is True and newest["seq"] == 5, "...and is what the host keeps", newest)
+        # §5: more than 24 h ahead of the host's clock is skipped, for an existing id or a new one
+        far = 2**63 - 1
+        c.equal(a.call("POST", "/entries", {"entries": [record(1, updated=far, data="", deleted=True),
+                                                        record(77, updated=far)]})[1], {"seq": 5},
+                "merge: records dated more than a day ahead are skipped")
 
         # validation: the whole batch is refused, nothing is written (§7)
         bad = {

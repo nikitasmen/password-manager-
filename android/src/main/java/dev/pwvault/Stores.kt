@@ -83,6 +83,7 @@ class LocalStore(val file: File) : Store {
         var seq = doc.getLong("seq")
         var changed = false
         for (r in records) {
+            if (r.fromTheFuture()) continue
             val cur = entries.optJSONObject(r.id)?.let(Record::of)
             if (cur != null && !r.isNewer(cur)) continue
             entries.put(r.id, r.copy(seq = ++seq).json())
@@ -372,6 +373,8 @@ fun syncStores(local: Store, remote: Store, state: File, hostId: String): Boolea
     val lm = local.getMeta()
     val rm = remote.getMeta()
     if (lm == null && rm == null) return false
+    lm?.let(::requireKnownFormat)
+    rm?.let(::requireKnownFormat) // §3: never merge a newer format in, nor write ours into it
     if (lm != null && rm != null && lm.vaultId != rm.vaultId)
         throw VaultMismatch("The host holds a different vault (vault_id ${rm.vaultId}).")
     if (lm != null && (rm == null || metaWins(lm, rm))) remote.putMeta(lm, rm?.rev ?: 0) // a lost CAS race: next sync

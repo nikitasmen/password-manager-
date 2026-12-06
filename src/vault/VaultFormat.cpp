@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 
 #include "../core/base64.h"
 
@@ -51,6 +52,18 @@ namespace vaultformat {
 bool isNewer(const EntryRecord& in, const EntryRecord& cur) {
     if (in.updated != cur.updated) return in.updated > cur.updated;
     return in.data > cur.data;  // std::string compares bytes (as unsigned char), like PROTOCOL.md §5
+}
+
+void requireKnownFormat(const VaultMeta& meta) {
+    if (meta.v < 1 || meta.v > kFormatVersion)
+        throw std::runtime_error("this vault uses format v" + std::to_string(meta.v) +
+                                 ", which this app doesn't know: update the app");
+}
+
+bool fromTheFuture(const EntryRecord& in) {
+    using namespace std::chrono;
+    int64_t now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    return in.updated > now + 86'400'000;
 }
 
 VaultMeta createMeta(const std::string& password, CipherAlg alg, std::string& vaultKey, int iterations) {

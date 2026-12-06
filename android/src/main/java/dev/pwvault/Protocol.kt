@@ -114,6 +114,15 @@ data class Meta(
     }
 }
 
+/** §3 meta.v: the newest vault format this app reads and writes. */
+const val FORMAT_VERSION = 1
+
+/** §3: a vault format this app doesn't implement; its records would be wrong ones. */
+fun requireKnownFormat(m: Meta) {
+    if (m.v < 1 || m.v > FORMAT_VERSION)
+        throw ProtocolError("This vault uses format v${m.v}, which this app doesn't know. Update the app.")
+}
+
 fun deriveKek(password: String, m: Meta): ByteArray {
     if (m.kdf != "pbkdf2-sha256") throw ProtocolError("unsupported kdf: ${m.kdf}")
     return pbkdf2(password.toByteArray(), m.salt.unb64(), m.iter)
@@ -142,6 +151,8 @@ data class Record(
 
     /** §5: does this record replace [cur]? */
     fun isNewer(cur: Record) = if (updated != cur.updated) updated > cur.updated else compareBytes(data, cur.data) > 0
+    /** §5: more than 24 h ahead of this clock; stores skip it, or one device could date tombstones past any edit. */
+    fun fromTheFuture() = updated > System.currentTimeMillis() + 86_400_000L
 
     companion object {
         fun of(j: JSONObject) = Record(

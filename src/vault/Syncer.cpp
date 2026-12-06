@@ -115,6 +115,10 @@ bool syncStores(IVaultStore& local, IVaultStore& remote, const std::string& stat
     auto lm = local.getMeta();
     auto rm = remote.getMeta();
     if (!lm && !rm) return false;
+    if (lm)
+        vaultformat::requireKnownFormat(*lm);
+    if (rm)
+        vaultformat::requireKnownFormat(*rm);  // §3: never merge a newer format in, nor write ours into it
     if (lm && rm && lm->vaultId != rm->vaultId)
         throw VaultMismatch("the host holds a different vault (vault_id " + rm->vaultId + ")");
     if (lm && (!rm || metaWins(*lm, *rm))) {

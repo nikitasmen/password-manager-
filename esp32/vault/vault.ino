@@ -127,6 +127,12 @@ bool isNewer(JsonObjectConst in, JsonObjectConst cur) {
     return strcmp(in["data"] | "", cur["data"] | "") > 0;
 }
 
+// §5: more than 24 h ahead of the clock. Skipped while NTP hasn't set the clock (it then reads 1970).
+bool fromTheFuture(JsonObjectConst in) {
+    time_t now = time(nullptr);
+    return now > 1735689600 && in["updated"].as<int64_t>() > (int64_t)now * 1000 + 86400000LL;
+}
+
 void indexPut(const char* id, uint64_t s) {
     for (IndexEntry& e : seqIndex)
         if (!strcmp(e.id, id)) return void(e.seq = s);
@@ -529,6 +535,7 @@ esp_err_t hPostEntries(httpd_req_t* r) {
 
     int accepted = 0;
     for (JsonObject e : entries) {
+        if (fromTheFuture(e)) continue;
         String path = String("/e/") + e["id"].as<const char*>();
         JsonDocument cur;
         String raw = readFile(path);

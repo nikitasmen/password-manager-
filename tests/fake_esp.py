@@ -196,6 +196,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": "bad entry record"})
                 accepted = 0
                 for e in entries:
+                    if e["updated"] > time.time() * 1000 + 86_400_000:  # §5: from the future
+                        continue
                     cur = state["entries"].get(e["id"])
                     if cur and not newer(e, cur):
                         continue

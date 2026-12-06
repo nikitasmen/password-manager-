@@ -87,7 +87,13 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         updatedOf.clear()
     }
 
-    private fun useKey(k: ByteArray) {
+    private fun useKey(k: ByteArray) { // every unlock ends here
+        try {
+            local.getMeta()?.let(::requireKnownFormat)
+        } catch (e: ProtocolError) {
+            k.fill(0)
+            throw e
+        }
         lock()
         key = k
         reindex()
@@ -119,7 +125,8 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         runCatching { to?.noteAccess(c) }
     }
 
-    private fun nextTimestamp(id: String) = maxOf(System.currentTimeMillis(), (updatedOf[id] ?: 0) + 1)
+    private fun nextTimestamp(id: String) =
+        maxOf(System.currentTimeMillis(), (updatedOf[id] ?: 0).let { if (it == Long.MAX_VALUE) it else it + 1 })
 
     @Synchronized fun put(c: Credential) {
         val k = requireKey()
@@ -192,6 +199,7 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         requireKey()
         val r = mismatched() ?: throw IllegalStateException("No host holds another vault.")
         val meta = r.getMeta() ?: throw IllegalStateException("The board has no vault yet: a sync copies this one there.")
+        requireKnownFormat(meta)
         val k = unwrapVaultKey(boardPassword, meta) ?: return null
         val board = r.changesAfter(0).entries.associateBy { it.id }
         val add = mutableListOf<Pair<Credential, Long>>()

@@ -49,6 +49,10 @@ A record names its cipher in its `alg` field. A client MUST reject an `alg` it d
  "salt":"<base64, 16 bytes>","alg":"aes-256-gcm","key":"<AEAD blob>"}
 ```
 
+- `v`: the vault format version, 1 in this document. A client MUST refuse a meta whose `v` it doesn't implement:
+  it doesn't sync with a host holding one (it reports that the app needs an update; the host is skipped like an
+  unreachable one, not merged), and it doesn't unlock a local vault with one. Every record a client writes follows
+  the format of the vault's `v`, so a client that went on would write records the newer clients reject.
 - `vault_id`: 16 random bytes, fixed for the vault's lifetime. Two stores with different `vault_id`s hold different
   vaults and MUST NOT be merged (§8).
 - **KEK** = PBKDF2-HMAC-SHA256(master password as UTF-8, `salt`, `iter`, 32 bytes). `kdf` MUST be
@@ -96,8 +100,13 @@ in.updated > cur.updated, or
 in.updated == cur.updated and in.data > cur.data   (bytewise, as unsigned bytes)
 ```
 
-A record for an id the store doesn't have is always accepted. The rule is deterministic, so every store converges on
-the same winner. Receiving the same record twice changes nothing, since it isn't newer. A tombstone's empty `data`
+A record for an id the store doesn't have is always accepted, except as below. The rule is deterministic, so every
+store converges on the same winner.
+
+**Records from the future.** A store MUST skip (as rejected, silently) any incoming record whose `updated` is more than
+24 hours (86,400,000 ms) ahead of its own clock, whether or not it has the id. A store whose clock isn't set (before
+2025) skips this check. Without it, one paired device could post tombstones dated near the end of time: they would
+win every merge forever, so nobody could edit or recreate those entries again (§12). Receiving the same record twice changes nothing, since it isn't newer. A tombstone's empty `data`
 loses ties against any live record with the same `updated`.
 
 ## 6. Stores
@@ -156,7 +165,13 @@ with pairing on the next port up (§9).
 - A host's saved address may be an IP or a DNS name, with an optional `:port`. It may point at a TCP forwarder that
   passes the TLS stream through unopened (a Raspberry Pi in front of the board, so it can be reached from outside the
   network): the pinned cert and mutual TLS make that safe, since the forwarder sees only ciphertext. A forwarder that
-  terminates TLS breaks the protocol, by design. Pairing (§9) stays direct, on the host's own network.
+  terminates TLS breaks the protocol, by design. Pairing (§9) stays direct, on the host's own network: a forwarder
+  MUST pass only the main port. Prefer a VPN (WireGuard, Tailscale) to an open port forward: an open port lets anyone
+  on the internet start TLS handshakes, and the board holds two connections at a time, so a scanner alone can lock
+  devices out. A stolen device reaches the board from anywhere, while revoking it still takes a press at the board.
+- A host that can tell (not the board, which sees only its forwarder) MUST refuse `POST /pair` from a source address
+  that isn't loopback, private (RFC 1918), link-local or CGNAT (`100.64.0.0/10`, which VPNs use), with 403, before
+  it reads the request, so the internet can't close pairing.
 - Clients present a cert issued by that host's device CA (§10). The handshake refuses anything else.
 - Clients SHOULD keep one connection open: a handshake costs about 0.5 s, a reused request about 0.06 s.
 

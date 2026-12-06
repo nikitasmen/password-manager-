@@ -146,6 +146,28 @@ class VaultTest {
         assertEquals(Vault.Sync.Mismatch, mixed.sync()) // a different vault_id is never merged by sync
     }
 
+    @Test fun newerFormatIsRefused() { // §3 meta.v: not synced into, not adopted, not unlocked
+        val board = LocalStore(File(dir, "v-board.json"))
+        fun phone(n: String) = Vault(LocalStore(File(dir, "$n.json")), listOf(Host("board", Role.Dedicated, board)), File(dir, "$n-sync.json"))
+        val old = phone("v-old")
+        old.create("master", iterations = 1000)
+        old.put(Credential("GitHub", "nik", "pw"))
+        val m = board.getMeta()!!
+        assertTrue(board.putMeta(m.copy(v = FORMAT_VERSION + 1, rev = m.rev + 1), m.rev))
+        val seq = board.changesAfter(0).seq
+        old.put(Credential("Mail", "nik", "pw")) // works locally, reaches nothing
+        assertEquals(Vault.Sync.Error, old.status)
+        assertTrue(old.error.contains("Update the app"))
+        assertEquals(seq, board.changesAfter(0).seq)
+        assertFalse(phone("v-fresh").exists())
+        val local = LocalStore(File(dir, "v-old.json"))
+        val lm = local.getMeta()!!
+        assertTrue(local.putMeta(lm.copy(v = FORMAT_VERSION + 1), lm.rev))
+        old.lock()
+        assertTrue(runCatching { old.unlock("master") }.exceptionOrNull()?.message.orEmpty().contains("Update the app"))
+        assertFalse(old.unlocked)
+    }
+
     // PWVAULT_TEST_BOARD="host:port,server.pem,device.pem,device.key" (e.g. the desktop's files): read-only, safe on
     // the real board. 30 rounds must reuse one connection; a new TLS session per request ran the board out of RAM.
     /** A host that can go away. */
