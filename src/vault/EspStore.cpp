@@ -29,16 +29,18 @@ EspStore::Response EspStore::request(const std::string& method, const std::strin
     std::string port = std::to_string(cfg_.port);
     std::string url = std::string("https://") + kCertName + ":" + port + path;
 
-    // Connect to the configured host but verify the cert as pwvault.local (curl's equivalent of /etc/hosts).
-    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> resolve(nullptr, curl_slist_free_all);
+    // Connect to the configured host, an IP or a DNS name (a forwarder in front of the board), but verify the cert as
+    // pwvault.local. CONNECT_TO, unlike RESOLVE, takes names and leaves nothing behind in curl's DNS cache.
+    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> connectTo(nullptr, curl_slist_free_all);
     if (cfg_.host != kCertName)
-        resolve.reset(curl_slist_append(nullptr, (std::string(kCertName) + ":" + port + ":" + cfg_.host).c_str()));
+        connectTo.reset(curl_slist_append(
+            nullptr, (std::string(kCertName) + ":" + port + ":" + cfg_.host + ":" + port).c_str()));
     std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> headers(
         curl_slist_append(nullptr, "Content-Type: application/json"), curl_slist_free_all);
 
     Response res{0, ""};
     curl_easy_setopt(c, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(c, CURLOPT_RESOLVE, resolve.get());
+    curl_easy_setopt(c, CURLOPT_CONNECT_TO, connectTo.get());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, headers.get());
     curl_easy_setopt(c, CURLOPT_CAINFO, cfg_.certPath.c_str());
     curl_easy_setopt(c, CURLOPT_SSLCERT, cfg_.clientCert.c_str());

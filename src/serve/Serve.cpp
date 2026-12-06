@@ -632,6 +632,9 @@ int runServe(int argc, char** argv) {
             }
         VaultService client(std::make_unique<LocalFileStore>(vaultPath), std::move(hosts), c.dataPath + "/sync.json");
         std::string standingFor;  // the better host this one stands down for, "" while serving
+        // p while standing down serves anyway for the pairing window (2 min code + 60 s approval), so devices can
+        // pair with this host whatever order things were set up in. Two hosts for a few minutes cost nothing (§6).
+        Clock::time_point pairUntil{};
         auto check = [&] {
             client.sync();
             std::string better;
@@ -640,7 +643,7 @@ int runServe(int argc, char** argv) {
                     better = s.id;
                     break;
                 }
-            if (!better.empty() && better != standingFor) {
+            if (!better.empty() && better != standingFor && Clock::now() > pairUntil) {
                 console.setOpen(false);
                 host.stop();
                 standingFor = better;
@@ -673,10 +676,19 @@ int runServe(int argc, char** argv) {
                     if (line == "q" || line == "quit")
                         break;
                     if (line == "p") {
-                        if (host.serving())
-                            host.openPairing("");
-                        else
-                            console.say("Not serving now: another host has this network.");
+                        if (!host.serving()) {
+                            try {
+                                host.start();
+                            } catch (const std::exception& e) {
+                                console.say(std::string("Can't serve for pairing: ") + e.what() + ".");
+                                continue;
+                            }
+                            standingFor.clear();
+                            console.setOpen(true);
+                            console.say("Serving for a few minutes so a device can pair, then standing down again.");
+                        }
+                        pairUntil = Clock::now() + std::chrono::minutes(3);
+                        host.openPairing("");
                     } else if (line == "d") {
                         host.listDevices();
                     } else if (line.rfind("r ", 0) == 0) {

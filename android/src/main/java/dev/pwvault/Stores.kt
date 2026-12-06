@@ -134,7 +134,7 @@ private fun tls(trust: PinnedTrust, key: KeyManager?) =
     SSLContext.getInstance("TLS").apply { init(key?.let { arrayOf(it) }, arrayOf(trust), null) }.socketFactory
 
 // The board's cert is named pwvault.local and pinned byte for byte, so "is it the pinned cert" is the name check too,
-// even when connecting by IP (what CURLOPT_RESOLVE does on the desktop).
+// even when connecting by IP or by a forwarder's name (what CURLOPT_CONNECT_TO does on the desktop).
 private fun pinnedName(pin: X509Certificate) =
     HostnameVerifier { _, s -> runCatching { s.peerCertificates[0].encoded.contentEquals(pin.encoded) }.getOrDefault(false) }
 

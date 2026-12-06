@@ -134,7 +134,8 @@ address on every network. `tests/fake_esp.py` implements the API in memory, as a
 syncs, as a client, with the hosts it's paired with before it serves and then every 60 s. When one of them answers
 holding the same vault (the same `vault_id` in its meta) and has a better role, or the same role and a lower id, it
 **stands down**: it stops both servers, and keeps syncing as an ordinary client. When that host has been gone for one
-check, it serves again. The check reaches paired hosts at their saved addresses; a host that moved isn't seen until
+check, it serves again. Opening pairing (§9) on a host that stood down makes it serve until the pairing window and
+its approval are over, then stand down again at the next check, so devices can pair with it in any order. The check reaches paired hosts at their saved addresses; a host that moved isn't seen until
 its address is updated, and once discovery (§9) exists it will find them wherever they are. Hosts it isn't paired with (someone else's vault on
 a shared network) don't count. Devices still pair with several hosts,
 one per network they use (the board at home, a Raspberry Pi at the office), and changes travel between them through
@@ -152,6 +153,10 @@ with pairing on the next port up (§9).
 - The server cert has the name `pwvault.local`; each host makes its own on first start (self-signed; `/server.pem`
   on the board), and clients receive it when pairing (§9). Clients pin that exact cert and verify the name `pwvault.local` even when
   they connect by IP.
+- A host's saved address may be an IP or a DNS name, with an optional `:port`. It may point at a TCP forwarder that
+  passes the TLS stream through unopened (a Raspberry Pi in front of the board, so it can be reached from outside the
+  network): the pinned cert and mutual TLS make that safe, since the forwarder sees only ciphertext. A forwarder that
+  terminates TLS breaks the protocol, by design. Pairing (§9) stays direct, on the host's own network.
 - Clients present a cert issued by that host's device CA (§10). The handshake refuses anything else.
 - Clients SHOULD keep one connection open: a handshake costs about 0.5 s, a reused request about 0.06 s.
 

@@ -56,6 +56,10 @@ def main():
                            f"{cfg}/server.pem,{cfg}/device.pem,{cfg}/device.key"), capture_output=True, text=True)
         c.check(r.returncode == 0 and "41 records round-tripped" in r.stdout,
                 "the C++ client's round trip through it (vault_test)", r.stdout[-400:] + r.stderr[-400:])
+        # A host address may be a DNS name (a forwarder in front of the board, split-horizon DNS), not just an IP
+        r = subprocess.run([f"{BUILD}/vault_test"], env=dict(client_env, PWVAULT_TEST_ESP=f"localhost:{PORT},"
+                           f"{cfg}/server.pem,{cfg}/device.pem,{cfg}/device.key"), capture_output=True, text=True)
+        c.check(r.returncode == 0, "...and by a DNS name instead of an IP", r.stdout[-400:] + r.stderr[-400:])
         host.stop()
 
     def standing_down():
@@ -68,6 +72,21 @@ def main():
         c.check(host.saw(r"Standing down: 127\.0\.0\.1:%d hosts this vault here" % (PORT + 10), 20) is not None,
                 "with a dedicated host of the same vault answering, it stands down")
         c.equal(curl(client_env, "GET", "/meta")[0], 0, "...and doesn't listen")
+        # p while stood down serves for the pairing window, so devices can pair whatever the setup order. Going back
+        # to standing down takes 3-4 minutes, too long for this suite.
+        host.type("p")
+        c.check(host.saw(r"Serving for a few minutes so a device can pair", 10) is not None,
+                "p while stood down serves for pairing")
+        code = host.expect(r"Code (\w{4}-\w{4}-\w{4}-\w{4})").group(1)
+        phone_env = sandbox(tmp, "phone", espHost="127.0.0.1", espPort=str(PORT))
+        result = {}
+        t = threading.Thread(target=lambda: result.update(r=pair(phone_env, "phone", PORT + 1, code)))
+        t.start()
+        host.expect(r"Pair 'phone' with this host\?")
+        host.type("y")
+        t.join()
+        c.check(result["r"].returncode == 0 and curl(phone_env, "GET", "/devices")[0] == 200,
+                "...and a device pairs with it and reaches it", result["r"].stdout + result["r"].stderr)
         host.stop()
         fake.stop()
 
