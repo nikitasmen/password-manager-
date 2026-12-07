@@ -29,6 +29,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <unistd.h>
+extern char** environ;  // POSIX leaves declaring it to the program; macOS headers don't
 #define PATH_SEPARATOR "/"
 #endif
 #ifdef __APPLE__
