@@ -98,10 +98,18 @@ data class Meta(
     val vaultId: String, val rev: Int, val iter: Int, val salt: String, val alg: String, val key: String,
     val v: Int = 1, val kdf: String = "pbkdf2-sha256",
     val entryAlg: String = "", // the cipher for new entries on every device; "" = aes-256-gcm
+    val metaMac: String = "", // v2: proves a vault key holder wrote it (§3)
 ) {
     fun json(): JSONObject = JSONObject().put("v", v).put("vault_id", vaultId).put("rev", rev).put("kdf", kdf)
         .put("iter", iter).put("salt", salt).put("alg", alg).put("key", key)
         .apply { if (entryAlg.isNotEmpty()) put("entry_alg", entryAlg) }
+        .apply { if (metaMac.isNotEmpty()) put("meta_mac", metaMac) }
+
+    /** §3: with meta_mac set (v2), or cleared (v1 has none). */
+    fun signed(vaultKey: ByteArray) = copy(metaMac = if (v >= 2) hmac(metaMacKey(vaultKey), macMessage()).hex() else "")
+    fun verifies(vaultKey: ByteArray) = v >= 2 && MessageDigest.isEqual(signed(vaultKey).metaMac.toByteArray(),
+        metaMac.toByteArray())
+    fun macMessage() = "pwvault/v2/meta\n$vaultId\n$v\n$rev\n$kdf\n$iter\n$salt\n$alg\n$key\n$entryAlg".toByteArray()
 
     /** The cipher new entries get; an unknown name means AES too (§3). */
     fun entryCipher() = Alg.entries.firstOrNull { it.wire == entryAlg } ?: Alg.AES
@@ -110,12 +118,16 @@ data class Meta(
         fun of(j: JSONObject) = Meta(
             j.getString("vault_id"), j.getInt("rev"), j.getInt("iter"), j.getString("salt"), j.getString("alg"),
             j.getString("key"), j.getInt("v"), j.getString("kdf"), j.optString("entry_alg", ""),
+            j.optString("meta_mac", ""),
         )
     }
 }
 
 /** §3 meta.v: the newest vault format this app reads and writes. */
-const val FORMAT_VERSION = 1
+const val FORMAT_VERSION = 2 // reads v1 only to convert it
+
+/** §3: a hash, not an HMAC of the vault key, since entry ids are HMACs of it over any string a user types. */
+fun metaMacKey(vaultKey: ByteArray) = sha256(vaultKey + "pwvault/v2/meta-mac".toByteArray())
 
 /** §3: a vault format this app doesn't implement; its records would be wrong ones. */
 fun requireKnownFormat(m: Meta) {
@@ -131,8 +143,8 @@ fun deriveKek(password: String, m: Meta): ByteArray {
 /** A new vault's meta, and its fresh random vault key. */
 fun createMeta(password: String, alg: Alg = Alg.AES, iterations: Int = DEFAULT_ITERATIONS): Pair<Meta, ByteArray> {
     val vaultKey = randomBytes(32)
-    val m = Meta(randomBytes(16).hex(), 1, iterations, randomBytes(16).b64(), alg.wire, "")
-    return m.copy(key = seal(alg, deriveKek(password, m), vaultKey, KEY_AAD)) to vaultKey
+    val m = Meta(randomBytes(16).hex(), 1, iterations, randomBytes(16).b64(), alg.wire, "", v = FORMAT_VERSION)
+    return m.copy(key = seal(alg, deriveKek(password, m), vaultKey, KEY_AAD)).signed(vaultKey) to vaultKey
 }
 
 /** The vault key, or null for a wrong password (there's no password hash: a password is right if the key opens). */
@@ -169,7 +181,9 @@ fun entryId(vaultKey: ByteArray, platform: String): String {
     return hmac(vaultKey, lower.toByteArray()).copyOf(16).hex()
 }
 
-fun entryAad(id: String) = "pwvault/v1/entry/$id"
+/** §2: binds the blob to its id, date and delete flag. */
+fun entryAad(id: String, updated: Long, deleted: Boolean) = "pwvault/v2/entry/$id/$updated/${if (deleted) 1 else 0}"
+fun entryAadV1(id: String) = "pwvault/v1/entry/$id"
 
 /** A JSON string as nlohmann::json::dump() writes it, since the vectors pin the plaintext's exact bytes. */
 private fun jsonString(s: String) = buildString {
@@ -193,17 +207,47 @@ fun entryPlaintext(c: Credential) =
 
 fun sealEntry(vaultKey: ByteArray, c: Credential, updated: Long, nonce: ByteArray = randomBytes(12)): Record {
     val id = entryId(vaultKey, c.platform)
-    return Record(id, updated, false, c.alg.wire, seal(c.alg, vaultKey, entryPlaintext(c), entryAad(id), nonce))
+    return Record(id, updated, false, c.alg.wire,
+        seal(c.alg, vaultKey, entryPlaintext(c), entryAad(id, updated, false), nonce))
 }
 
-fun tombstone(id: String, updated: Long) = Record(id, updated, true, Alg.AES.wire, "")
+/** §4: the empty plaintext, sealed, so a delete can't be forged. */
+fun tombstone(vaultKey: ByteArray, id: String, updated: Long, nonce: ByteArray = randomBytes(12)) =
+    Record(id, updated, true, Alg.AES.wire, seal(Alg.AES, vaultKey, ByteArray(0), entryAad(id, updated, true), nonce))
 
-/** The credential, or null for a tombstone. Throws for a record that doesn't open. */
-fun openEntry(vaultKey: ByteArray, r: Record): Credential? {
-    if (r.deleted) return null
+private fun credentialOf(plain: ByteArray, alg: Alg) = JSONObject(String(plain)).let {
+    Credential(it.getString("platform"), it.getString("username"), it.getString("password"), alg)
+}
+
+/**
+ * The credential, or null for a tombstone. Throws for a record that doesn't open, which in v2 means forged. [v] is
+ * the vault's format: a v1 vault (about to be converted) reads v1 records, and v2 ones from a conversion cut short.
+ */
+fun openEntry(vaultKey: ByteArray, r: Record, v: Int = FORMAT_VERSION): Credential? {
     val alg = Alg.of(r.alg)
-    val j = JSONObject(String(open(alg, vaultKey, r.data, entryAad(r.id))))
-    return Credential(j.getString("platform"), j.getString("username"), j.getString("password"), alg)
+    if (v < 2) {
+        if (r.deleted) return null
+        val plain = try { open(alg, vaultKey, r.data, entryAadV1(r.id)) } catch (e: DecryptError) {
+            open(alg, vaultKey, r.data, entryAad(r.id, r.updated, false))
+        }
+        return credentialOf(plain, alg)
+    }
+    val plain = open(alg, vaultKey, r.data, entryAad(r.id, r.updated, r.deleted))
+    if (r.deleted) return if (plain.isEmpty()) null else throw DecryptError()
+    return credentialOf(plain, alg)
+}
+
+/** §8 keyed sync: may this record reach the local store? v1 envelopes can't be checked; that's why v2 exists. */
+fun entryVerifies(vaultKey: ByteArray, r: Record, v: Int = FORMAT_VERSION) =
+    v < 2 || runCatching { openEntry(vaultKey, r, v) }.isSuccess
+
+/** §3 conversion: the v2 version (updated + 1) of a record that opens under v1; null if already v2 or neither. */
+fun upgradeRecord(vaultKey: ByteArray, r: Record): Record? {
+    if (entryVerifies(vaultKey, r, 2) || r.updated == Long.MAX_VALUE) return null
+    if (r.deleted) return if (r.data.isEmpty()) tombstone(vaultKey, r.id, r.updated + 1) else null
+    val c = runCatching { credentialOf(open(Alg.of(r.alg), vaultKey, r.data, entryAadV1(r.id)), Alg.of(r.alg)) }
+        .getOrNull() ?: return null
+    return sealEntry(vaultKey, c, r.updated + 1).takeIf { it.id == r.id } // a plaintext moved from another id: no
 }
 
 // §9

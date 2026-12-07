@@ -52,6 +52,7 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         private set
     private var key: ByteArray? = null
     private val index = mutableMapOf<String, Credential>() // entry id -> decrypted credential
+    private val tombstones = mutableSetOf<String>() // entry ids whose local record is a genuine tombstone
     private val updatedOf = mutableMapOf<String, Long>() // entry id -> record.updated, to keep timestamps increasing
     private var lastSync = 0L
 
@@ -72,11 +73,84 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         sync()
     }
 
-    /** false = wrong password. */
+    /**
+     * false = wrong password. §8: the local meta first, without syncing (a keyless sync would trust the hosts); if
+     * the password doesn't open it, or it doesn't verify, a host's meta (the password changed on another device).
+     */
     @Synchronized fun unlock(password: String): Boolean {
-        sync() // pick up password changes and entries from other devices first
+        if (local.getMeta() == null) sync() // a new phone learns about the vault from the hosts
         val meta = local.getMeta() ?: return false
-        useKey(unwrapVaultKey(password, meta) ?: return false)
+        requireKnownFormat(meta)
+        var got: Pair<ByteArray, String>? = null // the vault key, and the blob it came out of
+        fun opens(m: Meta): Boolean {
+            val k = unwrapVaultKey(password, m) ?: return false
+            if (m.v >= 2 && !m.verifies(k)) return false.also { k.fill(0) } // forged: made without the vault key
+            got = k to m.key
+            return true
+        }
+        if (!opens(meta) && !adoptHostMeta(meta, ::opens)) return false
+        useKey(got!!.first)
+        opened()
+        // The local meta may have been older than the hosts': if the sync brought a password change, the old
+        // password mustn't keep working here. (A new wrapping always has a new blob: fresh salt.)
+        if (local.getMeta()?.key != got!!.second && !verifyMasterPassword(password)) return false.also { lock() }
+        return true
+    }
+
+    /** §8, unlocking: a host's meta of this vault that [accept]s, written locally. */
+    private fun adoptHostMeta(mine: Meta, accept: (Meta) -> Boolean): Boolean {
+        for (h in hosts) {
+            val m = runCatching { h.store.getMeta() }.getOrNull() ?: continue // offline, revoked, ...: the next
+            if (m.vaultId != mine.vaultId || m.v !in 1..FORMAT_VERSION) continue
+            if (mine.v >= 2 && m.v < 2) continue // never back to v1, which has no meta_mac to check
+            if (!accept(m)) continue
+            local.putMeta(m, mine.rev)
+            return true
+        }
+        return false
+    }
+
+    /** Just unlocked: keyed sync, then convert a v1 vault (§3). */
+    private fun opened() {
+        sync()
+        if ((local.getMeta()?.v ?: FORMAT_VERSION) < FORMAT_VERSION) convert()
+    }
+
+    private fun convert() {
+        val k = requireKey()
+        upgradeLocal()
+        val m = local.getMeta()!!
+        if (local.putMeta(m.copy(v = FORMAT_VERSION, rev = m.rev + 1).signed(k), m.rev))
+            System.err.println("pwvault: converted the vault to format v$FORMAT_VERSION")
+        reindex()
+        sync()
+    }
+
+    /** §3 step 2 on the local store; true if anything changed. */
+    private fun upgradeLocal(): Boolean {
+        val k = requireKey()
+        val up = local.changesAfter(0).entries.mapNotNull { upgradeRecord(k, it) }
+        if (up.isEmpty()) return false
+        local.putEntries(up)
+        reindex()
+        return true
+    }
+
+    /** §8 repair: our genuine versions, dated past the forged ones the hosts returned; true if any. */
+    private fun repair(forged: List<Record>): Boolean {
+        val k = requireKey()
+        val now = System.currentTimeMillis()
+        val fixes = forged.groupBy { it.id }.mapNotNull { (id, fs) ->
+            val newest = fs.maxOf { it.updated }
+            val own = updatedOf[id]
+            // only a genuine record of ours, not already newer (pushed this round), and one a date can still beat
+            if (own == null || (id !in index && id !in tombstones) || own > newest || newest == Long.MAX_VALUE) null
+            else maxOf(now, newest + 1).let { t -> index[id]?.let { sealEntry(k, it, t) } ?: tombstone(k, id, t) }
+        }
+        if (fixes.isEmpty()) return false
+        System.err.println("pwvault: putting back ${fixes.size} record(s) a host had forged")
+        local.putEntries(fixes)
+        reindex()
         return true
     }
 
@@ -84,6 +158,7 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         key?.fill(0)
         key = null
         index.clear()
+        tombstones.clear()
         updatedOf.clear()
     }
 
@@ -104,11 +179,15 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
     private fun reindex() {
         val k = requireKey()
         index.clear()
+        tombstones.clear()
         updatedOf.clear()
+        val v = local.getMeta()?.v ?: FORMAT_VERSION
         for (r in local.changesAfter(0).entries) {
             updatedOf[r.id] = r.updated
             // one corrupt or tampered record must not lock you out of the rest
-            runCatching { openEntry(k, r) }.getOrNull()?.let { index[r.id] = it }
+            runCatching { openEntry(k, r, v) }
+                .onSuccess { c -> if (c != null) index[r.id] = c else tombstones += r.id }
+                .onFailure { System.err.println("pwvault: skipping unreadable entry ${r.id}: ${it.message}") }
         }
     }
 
@@ -148,14 +227,16 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         requireKey()
         val m = local.getMeta()!!
         if (m.entryCipher() == alg) return
-        check(local.putMeta(m.copy(entryAlg = alg.wire, rev = m.rev + 1), m.rev)) { "The vault changed meanwhile; try again." }
+        check(local.putMeta(m.copy(entryAlg = alg.wire, rev = m.rev + 1).signed(requireKey()), m.rev)) {
+            "The vault changed meanwhile; try again."
+        }
         sync()
     }
 
     @Synchronized fun remove(platform: String) {
         val id = entryId(requireKey(), platform)
         if (id !in index) return
-        local.putEntries(listOf(tombstone(id, nextTimestamp(id))))
+        local.putEntries(listOf(tombstone(requireKey(), id, nextTimestamp(id))))
         reindex()
         sync()
     }
@@ -172,11 +253,21 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
 
     /** Unlocks with a vault key from elsewhere (fingerprint unlock); false if it doesn't open the stored entries. */
     @Synchronized fun unlockWithKey(k: ByteArray): Boolean {
-        sync()
-        if (local.getMeta() == null) return false
+        if (!acceptKey(k.copyOf())) return false
         val records = local.changesAfter(0).entries.filter { !it.deleted }
-        useKey(k.copyOf())
         if (records.isNotEmpty() && index.isEmpty()) return false.also { lock() }
+        return true
+    }
+
+    /** §8: a key from elsewhere (PIN, fingerprint) takes the first meta whose meta_mac verifies under it. */
+    private fun acceptKey(k: ByteArray): Boolean {
+        if (local.getMeta() == null) sync()
+        val meta = local.getMeta() ?: return false.also { k.fill(0) }
+        requireKnownFormat(meta)
+        val verifies = { m: Meta -> m.v < 2 || m.verifies(k) }
+        if (!verifies(meta) && !adoptHostMeta(meta, verifies)) return false.also { k.fill(0) }
+        useKey(k)
+        opened()
         return true
     }
 
@@ -185,10 +276,9 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
 
     /** false = the blob doesn't open this vault. */
     @Synchronized fun unlockWithPinKey(pinKey: ByteArray, blob: String): Boolean {
-        sync()
+        if (local.getMeta() == null) sync()
         val meta = local.getMeta() ?: return false
-        useKey(try { open(Alg.AES, pinKey, blob, pinAad(meta.vaultId)) } catch (e: DecryptError) { return false })
-        return true
+        return acceptKey(try { open(Alg.AES, pinKey, blob, pinAad(meta.vaultId)) } catch (e: DecryptError) { return false })
     }
 
     /**
@@ -208,7 +298,7 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         for ((id, c) in index.entries.sortedBy { it.value.platform.lowercase() }) {
             val mine = updatedOf.getValue(id)
             val theirs = board[entryId(k, c.platform)]
-            val bc = theirs?.let { runCatching { openEntry(k, it) }.getOrNull() }
+            val bc = theirs?.let { runCatching { openEntry(k, it, meta.v) }.getOrNull() }
             when {
                 // Only here (or deleted, or unreadable, there): dated past the board's record, or §5 would drop it
                 bc == null -> add += c to maxOf(mine, (theirs?.updated ?: 0) + 1)
@@ -234,7 +324,7 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         lock()
         if (sync() != Sync.Ok) throw IllegalStateException("The entries are on the board, but this phone couldn't fetch " +
             "its vault yet ($error). Unlock with the board vault's password once it's reachable.")
-        useKey(plan.boardKey.copyOf())
+        check(acceptKey(plan.boardKey.copyOf())) { "The board's vault doesn't verify. Unlock with its password." }
     }
 
     /** The host to merge into: one holding another vault, when none synced (a phone used standalone, then paired). */
@@ -247,13 +337,25 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
      */
     @Synchronized fun sync(): Sync {
         if (hosts.isEmpty()) return Sync.Disabled.also { status = it }
+        val before = local.getMeta()?.v ?: 0
+        val forged = mutableListOf<Record>()
+        syncRound(forged)
+        if (unlocked) {
+            var again = before == 1 && (local.getMeta()?.v ?: 0) >= 2 && upgradeLocal() // another device converted (§3)
+            again = repair(forged) || again
+            if (again) syncRound(null) // push them now; forgeries in this round wait for the next sync
+        }
+        return status
+    }
+
+    private fun syncRound(forged: MutableList<Record>?) {
         val now = System.currentTimeMillis()
         lastSync = now
         var changed = false
         fun syncWith(s: HostStatus) {
             s.triedAt = now
             try {
-                changed = syncStores(local, s.host.store, syncState, s.host.id) || changed
+                changed = syncStores(local, s.host.store, syncState, s.host.id, key, forged) || changed
                 s.status = Sync.Ok
                 s.error = ""
             } catch (e: StoreUnavailable) {
@@ -275,7 +377,6 @@ class Vault(private val local: Store, initialHosts: List<Host>, private val sync
         for (s in away) if (hostStatus.none { it.status == Sync.Ok }) syncWith(s)
         if (changed && unlocked) reindex()
         summarize()
-        return status
     }
 
     /** What the hosts' last results add up to, best first: Ok if any synced. No hosts: Disabled. */

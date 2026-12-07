@@ -76,26 +76,131 @@ void VaultService::create(const std::string& masterPassword, CipherAlg alg, int 
     sync();
 }
 
+// PROTOCOL.md §8, unlocking: the local meta first, without syncing (a keyless sync would trust the hosts). If the
+// password doesn't open it, or it doesn't verify, a host's meta: the password may have changed on another device.
 bool VaultService::unlock(const std::string& masterPassword) {
-    sync();  // pick up password changes and entries from other devices first
+    if (!local_->getMeta())
+        sync();  // a new device learns about the vault from the hosts
     auto meta = local_->getMeta();
     if (!meta) return false;
     vaultformat::requireKnownFormat(*meta);
-    try {
-        std::string key = vaultformat::unwrapVaultKey(masterPassword, *meta);
+    std::string key, wrapped;  // the vault key, and the blob it came out of
+    auto opens = [&](const VaultMeta& m) {
+        try {
+            std::string k = vaultformat::unwrapVaultKey(masterPassword, m);
+            if (m.v >= 2 && !vaultformat::metaVerifies(m, k)) {  // forged: made without the vault key
+                vaultcrypto::wipe(k);
+                return false;
+            }
+            key = std::move(k);
+            wrapped = m.key;
+            return true;
+        } catch (const WrongPassword&) {
+            return false;
+        }
+    };
+    if (!opens(*meta) && !adoptHostMeta(*meta, opens))
+        return false;
+    lock();
+    vaultKey_ = std::move(key);
+    opened();
+    // The local meta can be older than the hosts' (we didn't sync first): if the sync brought a password change, the
+    // old password mustn't keep working here until the next unlock. (rewrap always changes the blob: fresh salt.)
+    auto now = local_->getMeta();
+    if (now && now->key != wrapped && !verifyMasterPassword(masterPassword)) {
         lock();
-        vaultKey_ = std::move(key);
-    } catch (const WrongPassword&) {
         return false;
     }
+    return true;
+}
+
+bool VaultService::adoptHostMeta(const VaultMeta& mine, const std::function<bool(const VaultMeta&)>& accept) {
+    for (SyncHost& h : hosts_) {
+        try {
+            auto m = h.store->getMeta();
+            if (!m || m->vaultId != mine.vaultId || m->v < 1 || m->v > kFormatVersion)
+                continue;
+            if (mine.v >= 2 && m->v < 2)
+                continue;  // never back to v1, which has no meta_mac to check
+            if (!accept(*m))
+                continue;
+            local_->putMeta(*m, mine.rev);
+            return true;
+        } catch (const std::exception&) {  // offline, revoked, ...: try the next
+        }
+    }
+    return false;
+}
+
+void VaultService::opened() {
+    reindex();
+    sync();
+    auto m = local_->getMeta();
+    if (m && m->v < kFormatVersion)
+        convert();
+}
+
+void VaultService::convert() {
+    upgradeLocal();
+    VaultMeta m = *local_->getMeta();
+    const int rev = m.rev;
+    m.v = kFormatVersion;
+    m.rev = rev + 1;
+    vaultformat::signMeta(m, vaultKey_);
+    if (local_->putMeta(m, rev))
+        std::cerr << "converted the vault to format v" << kFormatVersion << "\n";
+    reindex();
+    sync();
+}
+
+bool VaultService::upgradeLocal() {
+    std::vector<EntryRecord> up;
+    for (const EntryRecord& rec : local_->changesAfter(0).entries)
+        if (auto u = vaultformat::upgradeRecord(vaultKey_, rec))
+            up.push_back(std::move(*u));
+    if (up.empty())
+        return false;
+    putInBatches(*local_, up);  // device-only: the store is the board, which takes 32 per request
     reindex();
     return true;
+}
+
+bool VaultService::repair(const std::vector<EntryRecord>& forged) {
+    std::map<std::string, int64_t> newest;  // id -> the newest forged date the hosts returned
+    for (const EntryRecord& f : forged) {
+        auto [it, fresh] = newest.emplace(f.id, f.updated);
+        if (!fresh)
+            it->second = std::max(it->second, f.updated);
+    }
+    std::vector<EntryRecord> fixes;
+    for (const auto& [id, when] : newest) {
+        auto own = updatedOf_.find(id);
+        const bool live = index_.count(id) > 0, dead = tombstones_.count(id) > 0;
+        // only a genuine record of ours, not already newer (pushed this round), and one a date can still beat
+        if (own == updatedOf_.end() || (!live && !dead) || own->second > when || when == INT64_MAX)
+            continue;
+        const int64_t t = std::max(nowMs(), when + 1);
+        fixes.push_back(live ? vaultformat::sealEntry(vaultKey_, index_.at(id), t)
+                             : vaultformat::tombstone(vaultKey_, id, t));
+    }
+    if (fixes.empty())
+        return false;
+    std::cerr << "putting back " << fixes.size() << " record(s) a host had forged\n";
+    local_->putEntries(fixes);
+    reindex();
+    return true;
+}
+
+int VaultService::localFormat() {
+    auto m = local_->getMeta();
+    return m ? m->v : 0;
 }
 
 void VaultService::lock() {
     vaultcrypto::wipe(vaultKey_);
     for (auto& [id, c] : index_) vaultcrypto::wipe(c.password);
     index_.clear();
+    tombstones_.clear();
     updatedOf_.clear();
 }
 
@@ -110,11 +215,16 @@ void VaultService::requireUnlocked() const {
 void VaultService::reindex() {
     for (auto& [id, c] : index_) vaultcrypto::wipe(c.password);
     index_.clear();
+    tombstones_.clear();
     updatedOf_.clear();
+    const int v = localFormat();
     for (const EntryRecord& rec : local_->changesAfter(0).entries) {
         updatedOf_[rec.id] = rec.updated;
         try {
-            if (auto cred = vaultformat::openEntry(vaultKey_, rec)) index_[rec.id] = std::move(*cred);
+            if (auto cred = vaultformat::openEntry(vaultKey_, rec, v))
+                index_[rec.id] = std::move(*cred);
+            else
+                tombstones_.insert(rec.id);
         } catch (const std::exception& e) {  // one corrupt/tampered record must not lock you out of the rest
             std::cerr << "skipping unreadable entry " << rec.id << ": " << e.what() << "\n";
         }
@@ -176,7 +286,7 @@ bool VaultService::remove(const std::string& platform) {
     requireUnlocked();
     std::string id = vaultformat::entryId(vaultKey_, platform);
     if (!index_.count(id)) return false;
-    local_->putEntries({vaultformat::tombstone(id, nextTimestamp(id))});
+    local_->putEntries({vaultformat::tombstone(vaultKey_, id, nextTimestamp(id))});
     reindex();
     sync();
     return true;
@@ -205,6 +315,7 @@ void VaultService::setEntryCipher(CipherAlg alg) {
     const int rev = m.rev;
     m.entryAlg = cipherName(alg);
     m.rev = rev + 1;
+    vaultformat::signMeta(m, vaultKey_);
     if (!local_->putMeta(m, rev)) throw std::runtime_error("the vault changed meanwhile; try again");
     sync();
 }
@@ -237,18 +348,26 @@ std::string VaultService::sealKeyForPin(const std::string& pinKey) {
 }
 
 bool VaultService::unlockWithPinKey(const std::string& pinKey, const std::string& blob) {
-    sync();  // like unlock(): pick up entries from other devices first
+    if (!local_->getMeta())
+        sync();
     auto meta = local_->getMeta();
     if (!meta) return false;
     vaultformat::requireKnownFormat(*meta);
+    std::string key;
     try {
-        std::string key = makeCipher(CipherAlg::Aes256Gcm)->open(pinKey, blob, kPinAad + meta->vaultId);
-        lock();
-        vaultKey_ = std::move(key);
+        key = makeCipher(CipherAlg::Aes256Gcm)->open(pinKey, blob, kPinAad + meta->vaultId);
     } catch (const DecryptError&) {
         return false;
     }
-    reindex();
+    // §8: a key from elsewhere accepts the first meta whose meta_mac verifies under it
+    auto verifies = [&](const VaultMeta& m) { return m.v < 2 || vaultformat::metaVerifies(m, key); };
+    if (!verifies(*meta) && !adoptHostMeta(*meta, verifies)) {
+        vaultcrypto::wipe(key);
+        return false;
+    }
+    lock();
+    vaultKey_ = std::move(key);
+    opened();
     return true;
 }
 
@@ -256,6 +375,19 @@ bool VaultService::unlockWithPinKey(const std::string& pinKey, const std::string
 // the hosts after it in this round, and to the ones before it in the next.
 VaultService::SyncStatus VaultService::sync() {
     if (hosts_.empty()) return syncStatus_ = SyncStatus::Disabled;
+    const int before = localFormat();
+    std::vector<EntryRecord> forged;
+    syncRound(&forged);
+    if (isUnlocked()) {
+        bool again = before == 1 && localFormat() >= 2 && upgradeLocal();  // another device converted (§3)
+        again = repair(forged) || again;
+        if (again)
+            syncRound(nullptr);  // push them now; forgeries in this round wait for the next sync
+    }
+    return syncStatus_;
+}
+
+void VaultService::syncRound(std::vector<EntryRecord>* forged) {
     const auto now = lastSyncAttempt_ = std::chrono::steady_clock::now();
     bool changed = false;
     auto syncWith = [&](size_t i) {
@@ -263,7 +395,8 @@ VaultService::SyncStatus VaultService::sync() {
         s.triedAt = now;
         s.justChecked = false;
         try {
-            changed |= syncStores(*local_, *hosts_[i].store, syncStatePath_, hosts_[i].id);
+            changed |= syncStores(
+                *local_, *hosts_[i].store, syncStatePath_, hosts_[i].id, isUnlocked() ? &vaultKey_ : nullptr, forged);
             s.status = SyncStatus::Ok;
             s.error.clear();
         } catch (const StoreUnavailable& e) {
@@ -288,7 +421,6 @@ VaultService::SyncStatus VaultService::sync() {
         if (none() && !(hostStatus_[i].justChecked && now - hostStatus_[i].triedAt < kJustChecked)) syncWith(i);
     if (changed && isUnlocked()) reindex();
     summarize();
-    return syncStatus_;
 }
 
 // What the hosts' last results add up to: Ok if any synced, Error if none did and one failed, else Offline.

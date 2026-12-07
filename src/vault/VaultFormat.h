@@ -12,7 +12,7 @@
 #include "Crypto.h"
 
 constexpr int kDefaultKdfIterations = 600000;
-constexpr int kFormatVersion = 1;  // §3 meta.v: the newest vault format this build reads and writes
+constexpr int kFormatVersion = 2;  // §3 meta.v: the vault format this build writes (it reads v1 only to convert it)
 
 struct VaultMeta {
     int v = 1;
@@ -24,6 +24,7 @@ struct VaultMeta {
     std::string alg;   // cipher of `key`
     std::string key;   // AEAD blob of the vault key
     std::string entryAlg;  // cipher for new entries on every device; "" = aes-256-gcm (PROTOCOL.md §3)
+    std::string metaMac;   // v2: hex HMAC under a key from the vault key, over every field above (§3)
 };
 
 struct EntryRecord {
@@ -31,7 +32,7 @@ struct EntryRecord {
     int64_t updated = 0;
     bool deleted = false;
     std::string alg;
-    std::string data;  // AEAD blob, "" for tombstones
+    std::string data;  // AEAD blob (a v1 tombstone: "")
     uint64_t seq = 0;  // assigned by the store that holds it
 };
 
@@ -73,13 +74,24 @@ VaultMeta createMeta(const std::string& password,
 std::string deriveKek(const std::string& password, const VaultMeta& meta);
 std::string unwrapVaultKey(const std::string& password, const VaultMeta& meta);  // throws WrongPassword
 VaultMeta rewrap(const VaultMeta& meta, const std::string& vaultKey, const std::string& newPassword);
+// §3 meta_mac: sets it on a v2 meta (clears it on v1, which has none); and whether a meta carries a valid one.
+std::string metaMacKey(const std::string& vaultKey);
+std::string metaMacMessage(const VaultMeta& meta);
+void signMeta(VaultMeta& meta, const std::string& vaultKey);
+bool metaVerifies(const VaultMeta& meta, const std::string& vaultKey);
 
-// §4
+// §4. Records are written in v2 only; `v` (the vault's meta.v) says how to read one.
 std::string entryId(const std::string& vaultKey, const std::string& platform);
-std::string entryAad(const std::string& id);
+std::string entryAad(const std::string& id, int64_t updated, bool deleted);  // §2, v2
+std::string entryAadV1(const std::string& id);
 EntryRecord sealEntry(const std::string& vaultKey, const Credential& cred, int64_t updated);
-EntryRecord tombstone(const std::string& id, int64_t updated);
-std::optional<Credential> openEntry(const std::string& vaultKey, const EntryRecord& rec);  // nullopt = tombstone
+EntryRecord tombstone(const std::string& vaultKey, const std::string& id, int64_t updated);
+// nullopt = tombstone. Throws DecryptError for a record that doesn't open, which in v2 means forged or tampered.
+std::optional<Credential> openEntry(const std::string& vaultKey, const EntryRecord& rec, int v = kFormatVersion);
+bool entryVerifies(const std::string& vaultKey, const EntryRecord& rec, int v = kFormatVersion);  // §8 keyed pull
+// §3 conversion: the v2 version (updated + 1) of a record that opens under v1; nullopt if it's already v2 or opens
+// under neither.
+std::optional<EntryRecord> upgradeRecord(const std::string& vaultKey, const EntryRecord& rec);
 
 }  // namespace vaultformat
 

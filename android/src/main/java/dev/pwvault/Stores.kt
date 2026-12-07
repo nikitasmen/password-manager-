@@ -366,9 +366,17 @@ fun forgetCursors(state: File, hostId: String) {
     if (doc.optJSONObject("hosts")?.remove(hostId) != null) writeState(state, doc)
 }
 
-/** Returns whether the local store changed. */
+/** §8 keyed sync: may a client holding the vault key take this remote meta, which wins on rev? */
+private fun metaAcceptable(remote: Meta, local: Meta?, vaultKey: ByteArray) =
+    if (remote.v >= 2) remote.verifies(vaultKey) else local == null || local.v < 2 // a v1 meta never replaces a v2 one
 
-fun syncStores(local: Store, remote: Store, state: File, hostId: String): Boolean {
+/**
+ * Returns whether the local store changed. With [vaultKey] (unlocked), a keyed sync (§8): a remote meta or record
+ * that doesn't verify never reaches the local store; a forged meta is overwritten on the host with ours, and forged
+ * records go to [forged] for the caller to repair. Without it, a keyless copy under §5.
+ */
+fun syncStores(local: Store, remote: Store, state: File, hostId: String, vaultKey: ByteArray? = null,
+               forged: MutableList<Record>? = null): Boolean {
     var localChanged = false
     val lm = local.getMeta()
     val rm = remote.getMeta()
@@ -377,8 +385,18 @@ fun syncStores(local: Store, remote: Store, state: File, hostId: String): Boolea
     rm?.let(::requireKnownFormat) // §3: never merge a newer format in, nor write ours into it
     if (lm != null && rm != null && lm.vaultId != rm.vaultId)
         throw VaultMismatch("The host holds a different vault (vault_id ${rm.vaultId}).")
+    var format = lm?.v ?: 0 // of the local vault after this step: how pulled records are checked
     if (lm != null && (rm == null || metaWins(lm, rm))) remote.putMeta(lm, rm?.rev ?: 0) // a lost CAS race: next sync
-    else if (rm != null && (lm == null || metaWins(rm, lm))) localChanged = local.putMeta(rm, lm?.rev ?: 0)
+    else if (rm != null && (lm == null || metaWins(rm, lm))) {
+        if (vaultKey != null && !metaAcceptable(rm, lm, vaultKey)) {
+            System.err.println("pwvault: host ${hostId.take(8)} holds a forged vault meta (rev ${rm.rev}): putting ours back")
+            if (lm == null) return false
+            remote.putMeta(lm, rm.rev)
+        } else {
+            localChanged = local.putMeta(rm, lm?.rev ?: 0)
+            format = rm.v
+        }
+    }
 
     val vaultId = (lm ?: rm)!!.vaultId
     val saved = runCatching { JSONObject(state.readText()) }.getOrNull() // missing or corrupt: sync everything
@@ -395,8 +413,12 @@ fun syncStores(local: Store, remote: Store, state: File, hostId: String): Boolea
         mine = local.changesAfter(0)
     }
     push(remote, mine.entries)
-    if (theirs.entries.isNotEmpty()) {
-        local.putEntries(theirs.entries)
+    // keyed: only records a key holder made reach the local store
+    val (genuine, fake) = if (vaultKey != null && format >= 2) theirs.entries.partition { entryVerifies(vaultKey, it, format) }
+        else theirs.entries to emptyList()
+    forged?.addAll(fake)
+    if (genuine.isNotEmpty()) {
+        local.putEntries(genuine)
         localChanged = true
     }
     // mine.seq, not the post-pull seq: pulled records echo back once, which §5 ignores (PROTOCOL.md §8 step 6)

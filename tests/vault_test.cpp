@@ -63,28 +63,100 @@ void testVectors() {
 
         CHECK(vaultformat::entryId(vaultKey, "GitHub") == v["entry_id_github"]);
         CHECK(entry.id == v["entry_id_github"]);
-        auto cred = vaultformat::openEntry(vaultKey, entry);
+        // v1 entries are read only to convert a v1 vault (§3)
+        auto cred = vaultformat::openEntry(vaultKey, entry, 1);
         CHECK(cred && cred->platform == "GitHub" && cred->username == "nik" && cred->password == "s3cret");
         CHECK(cred->alg == alg);
 
         // our serialization of the entry plaintext matches the reference byte for byte
         const std::string plain = R"({"platform":"GitHub","username":"nik","password":"s3cret"})";
-        CHECK(cipher->seal(vaultKey, plain, vaultformat::entryAad(entry.id), nonce) == entry.data);
-        EntryRecord mine = vaultformat::sealEntry(vaultKey, *cred, entry.updated);
-        CHECK(cipher->open(vaultKey, mine.data, vaultformat::entryAad(mine.id)) == plain);
+        CHECK(cipher->seal(vaultKey, plain, vaultformat::entryAadV1(entry.id), nonce) == entry.data);
+        CHECK(!vaultformat::entryVerifies(vaultKey, entry, 2));  // ...and is a forgery in a v2 vault
+
+        // conversion: the same entry, as v2, one ms later
+        auto up = vaultformat::upgradeRecord(vaultKey, entry);
+        CHECK(up && up->updated == entry.updated + 1 && up->alg == entry.alg);
+        CHECK(vaultformat::openEntry(vaultKey, *up)->password == "s3cret");
+        CHECK(!vaultformat::upgradeRecord(vaultKey, *up));  // already v2
 
         // AAD binds a blob to its id: moving it to another id must fail
         EntryRecord moved = entry;
         moved.id = std::string(32, 'f');
         bool tamperDetected = false;
         try {
-            vaultformat::openEntry(vaultKey, moved);
+            vaultformat::openEntry(vaultKey, moved, 1);
         } catch (const DecryptError&) {
             tamperDetected = true;
         }
         CHECK(tamperDetected);
     }
     std::cout << "vectors: ok\n";
+}
+
+// tests/protocol_vectors_v2.json, made by tests/make_vectors_v2.py from PROTOCOL.md alone
+void testVectorsV2() {
+    std::ifstream in(VECTORS_V2_PATH);
+    CHECK(in);
+    json v = json::parse(in);
+    const std::string vaultKey = fromHex(v["vault_key_hex"]), nonce = fromHex(v["nonce_hex"]);
+    const std::string password = v["password"];
+    CHECK(vaultcrypto::toHex(vaultformat::metaMacKey(vaultKey)) == v["mac_key_hex"]);
+    auto opensNot = [&](const EntryRecord& e) { return !vaultformat::entryVerifies(vaultKey, e); };
+
+    for (CipherAlg alg : allCiphers()) {
+        const json& t = v[cipherName(alg)];
+        auto cipher = makeCipher(alg);
+        VaultMeta meta = t["meta"].get<VaultMeta>();
+        CHECK(meta.v == 2 && vaultformat::metaMacMessage(meta) == t["meta_mac_message"]);
+        CHECK(json(meta) == t["meta"]);  // meta_mac survives a round trip
+        VaultMeta resigned = meta;
+        vaultformat::signMeta(resigned, vaultKey);
+        CHECK(resigned.metaMac == meta.metaMac && vaultformat::metaVerifies(meta, vaultKey));
+        CHECK(vaultformat::unwrapVaultKey(password, meta) == vaultKey);
+        VaultMeta withAlg = t["meta_entry_alg"].get<VaultMeta>();
+        CHECK(vaultformat::metaVerifies(withAlg, vaultKey));
+        // every field is covered: change any one, and it doesn't verify
+        for (auto change : std::vector<std::function<void(VaultMeta&)>>{
+                 [](VaultMeta& m) { m.rev++; },
+                 [](VaultMeta& m) { m.iter++; },
+                 [](VaultMeta& m) { m.v = 3; },
+                 [](VaultMeta& m) { m.salt[0] ^= 1; },
+                 [](VaultMeta& m) { m.key[0] ^= 1; },
+                 [](VaultMeta& m) { m.entryAlg = "aes-256-gcm"; },
+                 [](VaultMeta& m) { m.vaultId[0] = 'f'; },
+                 [](VaultMeta& m) { m.metaMac[0] = m.metaMac[0] == '0' ? '1' : '0'; },
+                 [](VaultMeta& m) { m.metaMac.clear(); }}) {
+            VaultMeta m = withAlg;
+            change(m);
+            CHECK(!vaultformat::metaVerifies(m, vaultKey));
+        }
+        CHECK(!vaultformat::metaVerifies(meta, std::string(32, 'x')));  // another key
+
+        EntryRecord entry = t["entry"].get<EntryRecord>();
+        const std::string plain = R"({"platform":"GitHub","username":"nik","password":"s3cret"})";
+        CHECK(cipher->seal(vaultKey, plain, vaultformat::entryAad(entry.id, entry.updated, false), nonce) ==
+              entry.data);
+        CHECK(vaultformat::openEntry(vaultKey, entry)->password == "s3cret");
+        EntryRecord mine = vaultformat::sealEntry(vaultKey, {"GitHub", "nik", "s3cret", alg}, entry.updated);
+        CHECK(mine.id == entry.id && vaultformat::openEntry(vaultKey, mine)->password == "s3cret");
+        // the envelope is bound: a new date, a delete flag, another id all fail
+        EntryRecord later = entry, deleted = entry, moved = entry;
+        later.updated++;
+        deleted.deleted = true;
+        moved.id = std::string(32, 'f');
+        CHECK(vaultformat::entryVerifies(vaultKey, entry) && opensNot(later) && opensNot(deleted) && opensNot(moved));
+    }
+
+    EntryRecord dead = v["tombstone"].get<EntryRecord>();
+    CHECK(makeCipher(CipherAlg::Aes256Gcm)
+              ->seal(vaultKey, "", vaultformat::entryAad(dead.id, dead.updated, true), nonce) == dead.data);
+    CHECK(vaultformat::entryVerifies(vaultKey, dead) && !vaultformat::openEntry(vaultKey, dead));
+    EntryRecord v1Dead = dead, revived = dead, sooner = dead;
+    v1Dead.data = "";         // a v1 tombstone: anyone could make one
+    revived.deleted = false;  // undelete
+    sooner.updated--;
+    CHECK(opensNot(v1Dead) && opensNot(revived) && opensNot(sooner));
+    std::cout << "vectors v2: ok\n";
 }
 
 void testMergeRule(const fs::path& dir) {
@@ -677,6 +749,115 @@ void testHostileHost(const fs::path& dir) {
     std::cout << "hostile host: ok (changed and moved records don't open; a changed key blob doesn't unlock)\n";
 }
 
+// §8 keyed sync: a paired device or host without the master password writes straight to the host (no key needed for
+// any of this). Unlocked clients drop all of it, keep their own versions, and put them back on the host.
+void testForgeries(const fs::path& dir) {
+    LocalFileStore host((dir / "f-host.json").string());
+    auto a = makeDevice(dir, "f-a", host);
+    a.vault->create("master", CipherAlg::Aes256Gcm, 1000);
+    a.vault->put({"Mail", "nik", "mail-old", CipherAlg::Aes256Gcm});
+    auto byId = [&](const std::string& id) {
+        for (const EntryRecord& e : host.changesAfter(0).entries)
+            if (e.id == id)
+                return e;
+        throw std::runtime_error("no record " + id);
+    };
+    const EntryRecord oldMail = host.changesAfter(0).entries.at(0);  // captured: a genuine, older version
+    a.vault->put({"Mail", "nik", "mail-new", CipherAlg::Aes256Gcm});
+    a.vault->put({"Bank", "nik", "bank-pw", CipherAlg::Aes256Gcm});
+    auto b = makeDevice(dir, "f-b", host);
+    CHECK(b.vault->unlock("master") && b.vault->get("Bank")->password == "bank-pw");
+    std::string bank;  // ids are hidden from the store; Bank's is the other one
+    for (const EntryRecord& e : host.changesAfter(0).entries)
+        if (e.id != oldMail.id)
+            bank = e.id;
+
+    const int64_t soon = byId(oldMail.id).updated + 3'600'000;  // an hour ahead: within §5's 24 h
+    EntryRecord rollback = oldMail;                             // the old password, dated newer
+    rollback.updated = soon;
+    EntryRecord v1Delete{bank, soon, true, "aes-256-gcm", "", 0};  // v1's unauthenticated tombstone
+    host.putEntries({rollback, v1Delete});
+    CHECK(byId(oldMail.id).updated == soon && byId(bank).deleted);  // the host took them (it can't tell)
+    VaultMeta m = *host.getMeta();
+    VaultMeta forgedMeta = m;  // a higher rev with junk key: v1 would lock everyone out
+    forgedMeta.rev += 5;
+    forgedMeta.key[forgedMeta.key.size() / 2] ^= 1;
+    CHECK(host.putMeta(forgedMeta, m.rev));
+
+    CHECK(b.vault->sync() == VaultService::SyncStatus::Ok);
+    CHECK(b.vault->get("Mail")->password == "mail-new" && b.vault->get("Bank")->password == "bank-pw");
+    // ...and put back: the host holds genuine, newer versions again, and the real meta
+    CHECK(byId(oldMail.id).updated > soon && !byId(bank).deleted && byId(bank).updated > soon);
+    CHECK(host.getMeta()->key == m.key);
+    b.vault->lock();
+    CHECK(b.vault->unlock("master") && b.vault->get("Mail")->password == "mail-new");
+
+    auto c = makeDevice(dir, "f-c", host);  // a new device gets the real vault
+    CHECK(c.vault->unlock("master") && c.vault->get("Mail")->password == "mail-new" && c.vault->get("Bank"));
+
+    // A forgery that reached a local file anyway (a keyless sync: --serve shares the file, §8) isn't trusted there
+    EntryRecord flagged = byId(bank);  // the real record, marked deleted
+    flagged.deleted = true;
+    flagged.updated++;
+    host.putEntries({flagged});
+    b.vault->lock();
+    auto keyless = makeDevice(dir, "f-b", host);  // b's own files, locked: a plain copy, like --serve
+    keyless.vault->sync();
+    auto b2 = makeDevice(dir, "f-b", host);
+    CHECK(b2.vault->unlock("master"));
+    CHECK(!b2.vault->get("Bank"));  // the local copy holds the forgery: not shown, not repaired from...
+    CHECK(a.vault->sync() == VaultService::SyncStatus::Ok);  // ...and a device that has the real one repairs it
+    CHECK(!byId(bank).deleted);
+    CHECK(b2.vault->sync() == VaultService::SyncStatus::Ok && b2.vault->get("Bank")->password == "bank-pw");
+    std::cout << "forgeries: ok (rollback, forged deletes, forged meta: dropped, repaired on the host)\n";
+}
+
+// §3 conversion: a v1 vault, as the step-1 apps left it, converts on the first unlock; a device holding an offline
+// v1 edit keeps it when it sees the conversion.
+void testConversion(const fs::path& dir) {
+    auto v1Record = [](const std::string& key, const Credential& c, int64_t updated) {
+        EntryRecord e = vaultformat::sealEntry(key, c, updated);
+        const std::string plain =
+            nlohmann::ordered_json{{"platform", c.platform}, {"username", c.username}, {"password", c.password}}.dump();
+        e.data = makeCipher(c.alg)->seal(key, plain, vaultformat::entryAadV1(e.id));
+        return e;
+    };
+    std::string key;
+    VaultMeta meta = vaultformat::createMeta("master", CipherAlg::Aes256Gcm, key, 1000);
+    meta.v = 1;
+    meta.metaMac.clear();
+    LocalFileStore host((dir / "c-host.json").string());
+    CHECK(host.putMeta(meta, 0));
+    const int64_t t = 1'700'000'000'000;
+    host.putEntries({v1Record(key, {"GitHub", "nik", "gh", CipherAlg::Aes256Gcm}, t),
+                     v1Record(key, {"Mail", "nik", "mail", CipherAlg::ChaCha20Poly1305}, t),
+                     {vaultformat::entryId(key, "Gone"), t, true, "aes-256-gcm", "", 0}});
+
+    auto b = makeDevice(dir, "c-b", host);  // b has a v1 copy (synced, never unlocked) and edits offline
+    CHECK(b.vault->exists());
+    LocalFileStore bFile((dir / "c-b.json").string());
+    bFile.putEntries({v1Record(key, {"Mail", "nik", "mail-offline", CipherAlg::Aes256Gcm}, t + 5000)});
+
+    auto a = makeDevice(dir, "c-a", host);  // the first to unlock converts
+    CHECK(a.vault->unlock("master"));
+    CHECK(host.getMeta()->v == 2 && vaultformat::metaVerifies(*host.getMeta(), key) && host.getMeta()->rev == 2);
+    for (const EntryRecord& e : host.changesAfter(0).entries)
+        CHECK(vaultformat::entryVerifies(key, e));
+    CHECK(a.vault->platforms() == std::vector<std::string>({"GitHub", "Mail"}));
+    CHECK(a.vault->get("Mail")->alg == CipherAlg::ChaCha20Poly1305);
+
+    CHECK(b.vault->unlock("master"));  // b sees the conversion; its offline edit survives, as v2
+    CHECK(bFile.getMeta()->v == 2 && b.vault->get("Mail")->password == "mail-offline");
+    for (const EntryRecord& e : bFile.changesAfter(0).entries)
+        CHECK(vaultformat::entryVerifies(key, e));
+    CHECK(a.vault->sync() == VaultService::SyncStatus::Ok && a.vault->get("Mail")->password == "mail-offline");
+
+    // after conversion, v1 records are forgeries like any other
+    host.putEntries({v1Record(key, {"GitHub", "nik", "planted", CipherAlg::Aes256Gcm}, t + 3'600'000'000)});
+    CHECK(a.vault->sync() == VaultService::SyncStatus::Ok && a.vault->get("GitHub")->password == "gh");
+    std::cout << "conversion: ok (v1 -> v2 on first unlock; offline v1 edits kept; later v1 records refused)\n";
+}
+
 // §3 meta.v: a vault in a newer format is never synced into, merged or unlocked: this build would write records the
 // newer clients reject. The host is reported (Error), the local vault keeps working.
 void testNewerFormat(const fs::path& dir) {
@@ -781,6 +962,7 @@ int main() {
     fs::path dir = fs::temp_directory_path() / ("vault_test_" + std::to_string(std::random_device{}()));
     fs::create_directories(dir);
     testVectors();
+    testVectorsV2();
     testMergeRule(dir);
     testSync(dir);
     testHosts(dir);
@@ -790,6 +972,8 @@ int main() {
     testHostOrderAndChecks(dir);
     testHostileHost(dir);
     testNewerFormat(dir);
+    testForgeries(dir);
+    testConversion(dir);
     if (const char* esp = std::getenv("PWVAULT_TEST_ESP")) testEsp(dir, esp);
     if (const char* pair = std::getenv("PWVAULT_TEST_PAIR")) testPair(dir, pair);
     fs::remove_all(dir);

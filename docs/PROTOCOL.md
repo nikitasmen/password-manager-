@@ -1,10 +1,11 @@
-# pwvault protocol, v1
+# pwvault protocol, v2
 
 This is the contract shared by every pwvault client (the desktop app, the Android app in `android/`) and every store (a local
 file, a host: the ESP32 board, the desktop app's `--serve` mode, `tests/fake_esp.py`). If the code and this document disagree, one of them is a bug. Change
 this document first.
 
-A client is correct when it reproduces `tests/protocol_vectors.json` byte for byte and follows the rules below.
+A client is correct when it reproduces `tests/protocol_vectors_v2.json` (and, for reading v1 vaults while it converts
+them, `tests/protocol_vectors.json`) byte for byte and follows the rules below.
 Only clients encrypt and decrypt. Stores hold ciphertext and never see a key.
 
 The key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
@@ -36,20 +37,24 @@ to open.
 
 | Blob                   | Key            | AAD (ASCII)                   |
 |------------------------|----------------|-------------------------------|
-| wrapped vault key (§3) | KEK            | `pwvault/v1/key`              |
-| entry (§4)             | vault key      | `pwvault/v1/entry/<id>`       |
+| wrapped vault key (§3) | KEK            | `pwvault/v1/key` (unchanged in v2) |
+| entry (§4)             | vault key      | `pwvault/v2/entry/<id>/<updated>/<deleted>` |
 | PIN blob (§11)         | PIN wrap key   | `pwvault-pin:<vault_id>`      |
+
+In the entry AAD, `<updated>` is the record's `updated` in decimal, without leading zeros (`-` for a negative
+number), and `<deleted>` is `1` for a tombstone and `0` otherwise. v1 entries used `pwvault/v1/entry/<id>`; that
+AAD is only read while converting a v1 vault (§3).
 
 A record names its cipher in its `alg` field. A client MUST reject an `alg` it doesn't know rather than guess.
 
 ## 3. Vault meta and keys
 
 ```json
-{"v":1,"vault_id":"<32 hex>","rev":1,"kdf":"pbkdf2-sha256","iter":600000,
- "salt":"<base64, 16 bytes>","alg":"aes-256-gcm","key":"<AEAD blob>"}
+{"v":2,"vault_id":"<32 hex>","rev":1,"kdf":"pbkdf2-sha256","iter":600000,
+ "salt":"<base64, 16 bytes>","alg":"aes-256-gcm","key":"<AEAD blob>","meta_mac":"<64 hex>"}
 ```
 
-- `v`: the vault format version, 1 in this document. A client MUST refuse a meta whose `v` it doesn't implement:
+- `v`: the vault format version, 2 in this document. A client MUST refuse a meta whose `v` it doesn't implement:
   it doesn't sync with a host holding one (it reports that the app needs an update; the host is skipped like an
   unreachable one, not merged), and it doesn't unlock a local vault with one. Every record a client writes follows
   the format of the vault's `v`, so a client that went on would write records the newer clients reject.
@@ -65,7 +70,33 @@ A record names its cipher in its `alg` field. A client MUST reject an `alg` it d
 - `entry_alg` (optional): the cipher (§2) every device seals new entries with. Absent means `aes-256-gcm`; a client
   that doesn't know the name uses `aes-256-gcm` too. Changing it keeps everything else and sets `rev` to `rev + 1`.
   A client MUST keep the field when it rewrites the meta (a master password change), and writes it only when set.
+- `meta_mac` (v2): proves that whoever wrote this meta held the vault key, so a device or host without the master
+  password can't forge one, change a field, or replay an old one with a higher `rev`:
 
+  ```
+  mac key  = SHA-256(vault key || "pwvault/v2/meta-mac")              (32 bytes)
+  meta_mac = hex HMAC-SHA256(mac key, "pwvault/v2/meta\n" + vault_id + "\n" + v + "\n" + rev + "\n" + kdf + "\n" +
+                                      iter + "\n" + salt + "\n" + alg + "\n" + key + "\n" + entry_alg)
+  ```
+
+  Numbers are in decimal; an absent `entry_alg` is the empty string. The mac key is a hash, not an HMAC of the
+  vault key, because entry ids are HMACs of the vault key over any string a user can type. Every client that
+  writes a meta (a new vault, a password change, `entry_alg`) computes it anew. A client checks it as §8 says, and
+  right after unlocking: a meta whose mac doesn't verify under the vault key it opened is forged, and the client
+  refuses to use it.
+
+**Converting a v1 vault.** The first client to unlock a v1 vault converts it, once every device runs a client that
+refuses formats it doesn't know (above); a client MUST NOT convert sooner. Converting:
+
+1. Syncs with every host that answers (the keyless v1 rules, §8), so the local store has the latest of everything.
+2. Re-seals every record in the local store that opens under v1 (a live entry whose `data` opens with the v1 AAD,
+   or a tombstone with `data: ""`) as a v2 record with `updated + 1`, so it beats the v1 version on every store.
+   Records that don't open stay as they are, and v2 clients ignore them.
+3. Writes the meta with `v: 2`, `rev + 1` and `meta_mac`, then syncs.
+
+A client whose local meta changes from v1 to v2 by a sync (another device converted) does step 2 on its own store,
+so edits it made before it saw the conversion survive. Converting trusts what the local store holds at that moment:
+a forged v1 record already there is sealed as genuine. After conversion, a v1 record is a forgery like any other.
 ## 4. Entries
 
 ```json
@@ -77,9 +108,11 @@ A record names its cipher in its `alg` field. A client MUST reject an `alg` it d
   on every device, and a store can't read platform names from ids.
 - **Plaintext** is the JSON object `{"platform":…,"username":…,"password":…}`, all three non-empty strings. The
   vectors expect exactly this key order, compact, with non-ASCII emitted as raw UTF-8.
-- `data` is the plaintext sealed with the vault key under `alg`, with AAD `pwvault/v1/entry/<id>`.
-- **Tombstone** (a delete): `deleted: true`, `data: ""`, `alg: "aes-256-gcm"`. It is kept forever, so the delete
-  propagates.
+- `data` is the plaintext sealed with the vault key under `alg`, with the entry AAD (§2), which binds it to the
+  record's `id`, `updated` and `deleted`. Changing any of them makes `data` fail to open.
+- **Tombstone** (a delete): `deleted: true`, `alg: "aes-256-gcm"`, and `data` the empty plaintext sealed with the
+  vault key under AES-256-GCM with the entry AAD. It is kept forever, so the delete propagates. (In v1, `data` was
+  `""`, so anyone could forge one.)
 - `seq` belongs to the store holding the record (§6). A store MUST ignore the `seq` of a record it receives and
   assign its own.
 - **Size:** a record's JSON SHOULD stay under 12 KB, so it fits in one ESP32 request (§7). Clients refuse larger
@@ -87,9 +120,8 @@ A record names its cipher in its `alg` field. A client MUST reject an `alg` it d
 - **Timestamps:** a client writing an entry sets `updated = max(now, updated of the version it has + 1)`. An edit
   therefore always beats the version it replaces, even if this device's clock is behind (see §12).
 
-**Known limit of v1:** the id depends only on the platform, so a vault holds one account per platform. Adding a
-second account for the same platform overwrites the first. Changing this means a new id derivation, which is a v2
-format with its own vectors.
+**Known limit:** the id depends only on the platform, so a vault holds one account per platform. Adding a second
+account for the same platform overwrites the first; name them apart (`gmail-personal`, `gmail-work`).
 
 ## 5. Merge rule
 
@@ -106,8 +138,10 @@ store converges on the same winner.
 **Records from the future.** A store MUST skip (as rejected, silently) any incoming record whose `updated` is more than
 24 hours (86,400,000 ms) ahead of its own clock, whether or not it has the id. A store whose clock isn't set (before
 2025) skips this check. Without it, one paired device could post tombstones dated near the end of time: they would
-win every merge forever, so nobody could edit or recreate those entries again (§12). Receiving the same record twice changes nothing, since it isn't newer. A tombstone's empty `data`
-loses ties against any live record with the same `updated`.
+win every merge forever, so nobody could edit or recreate those entries again (§12).
+
+Receiving the same record twice changes nothing, since it isn't newer. Stores apply this rule without a key, so they
+can't tell a forged record from a real one; clients do (§8).
 
 ## 6. Stores
 
@@ -222,6 +256,34 @@ missing from it, means "sync everything" with that host, which §5 makes harmles
    the post-pull local `seq` could skip a write another app instance made meanwhile. The cost is that records get
    echoed back once in each direction, and §5 ignores them.
 
+**Keyed sync (v2).** The steps above are *keyless*: what a store, `--serve`, or a new device before its first unlock
+does, trusting the hosts. A client that holds the vault key (it's unlocked) MUST check what it takes from a host
+before it writes it to its local store, so a host or a paired device without the master password can't change it:
+
+- **Meta (step 1).** A remote meta that wins is adopted only if it is v2 and its `meta_mac` verifies under the vault
+  key, or if both metas are v1 (a vault not converted yet). Otherwise it's forged: the client logs it, and writes its
+  own meta over it on the host (`putMeta(local, remote.rev)`). A v1 meta never replaces a v2 one, whatever its `rev`.
+- **Entries (step 5).** In a v2 vault (the local meta after step 1), a pulled record is written to the local store
+  only if its `data` opens with its entry AAD (§2); a tombstone must open to the empty plaintext. The others are
+  forged and dropped, so the local store only ever holds records a key holder made.
+- **Repair.** For each forged record a host returned, if the local store holds that id and its own record there is
+  older than the forged one, the client writes its own version again (re-sealed, with `updated = max(now, forged
+  updated + 1)`) and pushes it in a second round. That brings the host back to the real version, so new devices get
+  it too. A forged record for an id the client doesn't have is left alone: no client accepts it.
+
+A store (the board, `--serve`, the fake) keeps applying §5 to whatever it receives, forged or not; a client's local
+store is what the checks protect. A machine that both hosts and runs the app shares one `vault.json` (§6), so the
+keyless `--serve` can bring a forged record into it; the app there then ignores it, and the other devices repair
+it.
+
+**Unlocking (v2).** A client unlocks with its local meta first, without syncing. If the master password doesn't open
+it, or what it opens doesn't verify the meta's `meta_mac`, it tries each reachable host's meta of the same vault (a
+password changed on another device) and adopts the first that opens and verifies. With a key from elsewhere (PIN,
+fingerprint), it accepts the first of those metas whose `meta_mac` verifies under that key. Only then, holding the
+key, does it sync. If that sync brings a newer meta (the password changed on another device), the password typed
+MUST also open it, or the client locks again: an old password stops working as soon as a device hears of the change.
+A device with no local meta syncs keyless first, to learn the vault.
+
 An unreachable remote is *offline*: normal, not an error. The client keeps working on the local store and syncs
 later.
 
@@ -237,7 +299,8 @@ reported; the others still sync.
 older than 30 s.
 
 **Device-only mode** (`localCopy=false`): one host is the only store. No sync runs, and every read goes to that
-host. It needs exactly one paired host.
+host. It needs exactly one paired host. The client checks what it reads (`meta_mac` at unlock, each entry's AAD)
+and ignores forgeries, but there's no local copy to fall back on: a forged tombstone on that host hides the entry.
 
 ## 9. Pairing
 
@@ -365,8 +428,8 @@ far in the future makes that device's concurrent edits win until real time catch
 | Someone on your network | Nothing: mutual TLS with a pinned server cert. |
 | A device without a cert from the device CA | Nothing: the handshake is refused. |
 | A revoked device | One 403, then the connection is closed. |
-| One of your devices, without the master password | Ciphertext. With a PIN set, 5 tries at the PIN, then the PIN is deleted. |
-| A `server` or `peer` host alone | Ciphertext, needing the same offline brute force, and its CA key. No PIN secrets: it doesn't offer PINs. |
+| One of your devices, without the master password | Ciphertext. With a PIN set, 5 tries at the PIN, then the PIN is deleted. It can write to the hosts it's paired with, but since v2 it can't forge a meta or a record (deletes, rollbacks, new dates) that any client accepts; at worst it fills hosts with records clients drop and repair. |
+| A `server` or `peer` host alone | Ciphertext, needing the same offline brute force, and its CA key. No PIN secrets: it doesn't offer PINs. Like a device, it can withhold or drop data, but not forge any. |
 | The board alone | Ciphertext, which needs an offline brute force of the master password at 600,000 PBKDF2 rounds per guess. It also gets the CA key (it can issue certs for itself) and every device's PIN `secret`. |
 | A phone with fingerprint unlock, without your finger | Nothing more than without it: the key never leaves the phone's secure hardware, which needs a strong biometric match for every use, and adding a fingerprint destroys it. |
 | The board **and** a device with a PIN set | **The vault key, if the PIN is weak.** With the `secret` from the board's flash and `pin.json`, the PIN can be brute-forced offline without the board's try limit: each guess costs 600,000 PBKDF2 rounds, and a 4-digit PIN has 10,000 candidates. |
@@ -375,6 +438,11 @@ far in the future makes that device's concurrent edits win until real time catch
 flash by anyone holding the board. Two things would close this gap. ESP32 flash encryption (it burns eFuses and
 can't be undone) would keep the flash contents secret. A secure element would keep the secret out of readable storage
 altogether. Neither is used. If both a board and a device with a PIN can be stolen together, use a long PIN or no PIN.
+
+**What v2 still can't stop.** A host can always refuse service, drop records, or serve old ones: availability needs
+the local copies on every device. Without the vault key nobody can make a record clients accept, but a stolen device
+that is still unlocked, or one whose master password is known, can write anything, like its owner. The vault key
+never changes, not even with the master password (§3): rotating it is a separate feature.
 
 **Metadata the board sees:**
 

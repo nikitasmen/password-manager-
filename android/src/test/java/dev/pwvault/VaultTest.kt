@@ -18,6 +18,7 @@ import java.security.spec.ECGenParameterSpec
 
 class VaultTest {
     private val v = JSONObject(File("../tests/protocol_vectors.json").readText())
+    private val v2 = JSONObject(File("../tests/protocol_vectors_v2.json").readText())
     private val dir = Files.createTempDirectory("pwvault").toFile().apply { deleteOnExit() }
 
     @Test fun vectors() {
@@ -32,10 +33,14 @@ class VaultTest {
             assertEquals(vaultKey.hex(), unwrapVaultKey(v.getString("password"), meta)!!.hex())
             assertNull(unwrapVaultKey("wrong", meta))
 
+            // v1 entries are read only to convert a v1 vault (§3); in a v2 vault they're forgeries
             val cred = Credential("GitHub", "nik", "s3cret", alg)
             val entry = Record.of(x.getJSONObject("entry"))
-            assertEquals(entry, sealEntry(vaultKey, cred, v.getLong("updated"), nonce))
-            assertEquals(cred, openEntry(vaultKey, entry))
+            assertEquals(entry.data, seal(alg, vaultKey, entryPlaintext(cred), entryAadV1(entry.id), nonce))
+            assertEquals(cred, openEntry(vaultKey, entry, 1))
+            assertFalse(entryVerifies(vaultKey, entry))
+            val up = upgradeRecord(vaultKey, entry)!!
+            assertTrue(up.updated == entry.updated + 1 && openEntry(vaultKey, up) == cred && upgradeRecord(vaultKey, up) == null)
             assertEquals(Meta.of(meta.json()), meta)
         }
         assertEquals(v.getString("entry_id_github"), entryId(v.getString("vault_key_hex").unhex(), "gITHUB"))
@@ -43,13 +48,106 @@ class VaultTest {
             String(entryPlaintext(Credential("é\"\\\n\u0001", "u", "p"))))
     }
 
+    // tests/protocol_vectors_v2.json, made by tests/make_vectors_v2.py from PROTOCOL.md alone
+    @Test fun vectorsV2() {
+        val vaultKey = v2.getString("vault_key_hex").unhex()
+        val nonce = v2.getString("nonce_hex").unhex()
+        assertEquals(v2.getString("mac_key_hex"), metaMacKey(vaultKey).hex())
+        fun forged(r: Record) = !entryVerifies(vaultKey, r)
+        for (alg in Alg.entries) {
+            val x = v2.getJSONObject(alg.wire)
+            val meta = Meta.of(x.getJSONObject("meta"))
+            assertEquals(x.getString("meta_mac_message"), String(meta.macMessage()))
+            assertEquals(meta, meta.signed(vaultKey))
+            assertTrue(meta.verifies(vaultKey) && !meta.verifies(ByteArray(32)))
+            assertEquals(x.getJSONObject("meta").toString(), meta.json().toString().let { JSONObject(it).toString() })
+            assertEquals(vaultKey.hex(), unwrapVaultKey(v2.getString("password"), meta)!!.hex())
+            val withAlg = Meta.of(x.getJSONObject("meta_entry_alg"))
+            assertTrue(withAlg.verifies(vaultKey))
+            for (changed in listOf(withAlg.copy(rev = 4), withAlg.copy(iter = 1001), withAlg.copy(v = 3),
+                withAlg.copy(salt = "x" + withAlg.salt.drop(1)), withAlg.copy(key = "x" + withAlg.key.drop(1)),
+                withAlg.copy(entryAlg = ""), withAlg.copy(vaultId = "f" + withAlg.vaultId.drop(1)),
+                withAlg.copy(metaMac = ""), withAlg.copy(metaMac = "0".repeat(64)))) assertFalse(changed.verifies(vaultKey))
+
+            val cred = Credential("GitHub", "nik", "s3cret", alg)
+            val entry = Record.of(x.getJSONObject("entry"))
+            assertEquals(entry, sealEntry(vaultKey, cred, v2.getLong("updated"), nonce))
+            assertEquals(cred, openEntry(vaultKey, entry))
+            assertTrue(forged(entry.copy(updated = entry.updated + 1)) && forged(entry.copy(deleted = true)) &&
+                forged(entry.copy(id = "f".repeat(32))) && !forged(entry))
+        }
+        val dead = Record.of(v2.getJSONObject("tombstone"))
+        assertEquals(dead, tombstone(vaultKey, dead.id, dead.updated, nonce))
+        assertNull(openEntry(vaultKey, dead))
+        assertTrue(forged(dead.copy(data = "")) && forged(dead.copy(deleted = false)) && forged(dead.copy(updated = 1)))
+    }
+
     @Test fun mergeRule() {
         val a = Record("a".repeat(32), 5, false, "aes-256-gcm", "B")
         assertTrue(a.copy(updated = 6).isNewer(a))
         assertTrue(a.copy(data = "C").isNewer(a))
         assertFalse(a.isNewer(a))
-        assertFalse(tombstone(a.id, 5).isNewer(a)) // a tombstone loses ties
+        assertFalse(a.copy(deleted = true, data = "").isNewer(a)) // a v1 tombstone's empty data loses ties
         assertTrue(compareBytes("é", "z") > 0) // unsigned bytes, not signed
+    }
+
+    // §8 keyed sync: someone without the master password writes straight to the board. Unlocked phones drop it all,
+    // keep their own versions, and put them back.
+    @Test fun forgeriesAreDroppedAndRepaired() {
+        val board = LocalStore(File(dir, "f-board.json"))
+        fun phone(n: String) = Vault(LocalStore(File(dir, "$n.json")), listOf(Host("board", Role.Dedicated, board)), File(dir, "$n-sync.json"))
+        val a = phone("f-a")
+        a.create("master", iterations = 1000)
+        a.put(Credential("Mail", "nik", "mail-old"))
+        val oldMail = board.changesAfter(0).entries.single()
+        a.put(Credential("Mail", "nik", "mail-new"))
+        a.put(Credential("Bank", "nik", "bank-pw"))
+        fun rec(id: String) = board.changesAfter(0).entries.single { it.id == id }
+        val bank = board.changesAfter(0).entries.single { it.id != oldMail.id }.id
+        val b = phone("f-b")
+        assertTrue(b.unlock("master"))
+        val soon = rec(oldMail.id).updated + 3_600_000
+        board.putEntries(listOf(oldMail.copy(updated = soon), Record(bank, soon, true, "aes-256-gcm", "")))
+        val m = board.getMeta()!!
+        assertTrue(board.putMeta(m.copy(rev = m.rev + 5, key = "x" + m.key.drop(1)), m.rev))
+
+        assertEquals(Vault.Sync.Ok, b.sync())
+        assertEquals(listOf("bank-pw", "mail-new"), b.credentials().map { it.password })
+        assertTrue(rec(oldMail.id).updated > soon && !rec(bank).deleted && board.getMeta()!!.key == m.key) // put back
+        b.lock()
+        assertTrue(b.unlock("master") && phone("f-c").unlock("master"))
+    }
+
+    // §3: a v1 vault converts on the first unlock; a phone's offline v1 edit survives the conversion
+    @Test fun conversionFromV1() {
+        val (meta2, key) = createMeta("master", iterations = 1000)
+        val meta = meta2.copy(v = 1, metaMac = "")
+        fun v1(c: Credential, t: Long) = sealEntry(key, c, t).let {
+            it.copy(data = seal(c.alg, key, entryPlaintext(c), entryAadV1(it.id)))
+        }
+        val board = LocalStore(File(dir, "c-board.json"))
+        assertTrue(board.putMeta(meta, 0))
+        val t = 1_700_000_000_000
+        board.putEntries(listOf(v1(Credential("GitHub", "nik", "gh"), t), v1(Credential("Mail", "nik", "mail", Alg.CHACHA), t),
+            Record(entryId(key, "Gone"), t, true, "aes-256-gcm", "")))
+        fun phone(n: String) = Vault(LocalStore(File(dir, "$n.json")), listOf(Host("board", Role.Dedicated, board)), File(dir, "$n-sync.json"))
+        val b = phone("c-b")
+        assertTrue(b.exists()) // a v1 copy, never unlocked, then an offline edit
+        LocalStore(File(dir, "c-b.json")).putEntries(listOf(v1(Credential("Mail", "nik", "mail-offline"), t + 5000)))
+
+        val a = phone("c-a")
+        assertTrue(a.unlock("master"))
+        assertTrue(board.getMeta()!!.let { it.v == 2 && it.verifies(key) && it.rev == 2 })
+        assertTrue(board.changesAfter(0).entries.all { entryVerifies(key, it) })
+        assertEquals(listOf("GitHub", "Mail"), a.credentials().map { it.platform })
+
+        assertTrue(b.unlock("master"))
+        assertEquals("mail-offline", b.credentials().single { it.platform == "Mail" }.password)
+        a.sync()
+        assertEquals("mail-offline", a.credentials().single { it.platform == "Mail" }.password)
+        board.putEntries(listOf(v1(Credential("GitHub", "nik", "planted"), t + 3_600_000_000))) // now a forgery
+        a.sync()
+        assertEquals("gh", a.credentials().single { it.platform == "GitHub" }.password)
     }
 
     // Forgetting or re-pairing a host deletes pin.json only if the PIN is that host's (§11)

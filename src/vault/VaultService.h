@@ -2,9 +2,11 @@
 #define VAULT_SERVICE_H
 
 #include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -115,6 +117,14 @@ class VaultService {
     void reindex();
     void refresh();  // before a read: sync if stale, or re-read the store when there is no remote
     int64_t nextTimestamp(const std::string& id) const;
+    int localFormat();  // the local meta's v, 0 without one
+    // PROTOCOL.md §8, unlocking: a host's meta of this vault that `accept`s (opens and verifies), written locally.
+    bool adoptHostMeta(const VaultMeta& mine, const std::function<bool(const VaultMeta&)>& accept);
+    void opened();                                        // just unlocked: index, keyed sync, convert a v1 vault (§3)
+    void convert();                                       // §3: v1 -> v2
+    bool upgradeLocal();                                  // §3 step 2 on the local store; true if anything changed
+    bool repair(const std::vector<EntryRecord>& forged);  // §8: our versions over forged ones; true if any
+    void syncRound(std::vector<EntryRecord>* forged);
 
     std::unique_ptr<IVaultStore> local_;
     void summarize();
@@ -124,6 +134,7 @@ class VaultService {
     std::string syncStatePath_;
     std::string vaultKey_;                      // empty = locked
     std::map<std::string, Credential> index_;   // entry id -> decrypted credential
+    std::set<std::string> tombstones_;          // entry ids whose local record is a genuine tombstone
     std::map<std::string, int64_t> updatedOf_;  // entry id -> record.updated, to keep timestamps increasing
     SyncStatus syncStatus_ = SyncStatus::Disabled;
     std::string syncError_;

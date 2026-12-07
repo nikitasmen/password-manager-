@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/file.h>
@@ -83,7 +84,16 @@ bool metaWins(const VaultMeta& a, const VaultMeta& b) {
     return a.key != b.key ? a.key > b.key : a.entryAlg > b.entryAlg;
 }
 
-void push(IVaultStore& to, const std::vector<EntryRecord>& entries) {
+// §8 keyed sync: may a client holding the vault key take this remote meta, which wins on rev?
+bool metaAcceptable(const VaultMeta& remote, const std::optional<VaultMeta>& local, const std::string& vaultKey) {
+    if (remote.v >= 2)
+        return vaultformat::metaVerifies(remote, vaultKey);
+    return !local || local->v < 2;  // both v1 (not converted yet); a v1 meta never replaces a v2 one
+}
+
+}  // namespace
+
+void putInBatches(IVaultStore& to, const std::vector<EntryRecord>& entries) {
     std::vector<EntryRecord> batch;
     size_t bytes = 0;
     for (const EntryRecord& e : entries) {
@@ -99,8 +109,6 @@ void push(IVaultStore& to, const std::vector<EntryRecord>& entries) {
     if (!batch.empty()) to.putEntries(batch);
 }
 
-}  // namespace
-
 void forgetCursors(const std::string& statePath, const std::string& hostId) {
     StateLock lock(statePath);
     nlohmann::json state = loadState(statePath);
@@ -108,7 +116,12 @@ void forgetCursors(const std::string& statePath, const std::string& hostId) {
         writeState(statePath, state);
 }
 
-bool syncStores(IVaultStore& local, IVaultStore& remote, const std::string& statePath, const std::string& hostId) {
+bool syncStores(IVaultStore& local,
+                IVaultStore& remote,
+                const std::string& statePath,
+                const std::string& hostId,
+                const std::string* vaultKey,
+                std::vector<EntryRecord>* forged) {
     bool localChanged = false;
 
     // 1. meta
@@ -121,10 +134,20 @@ bool syncStores(IVaultStore& local, IVaultStore& remote, const std::string& stat
         vaultformat::requireKnownFormat(*rm);  // §3: never merge a newer format in, nor write ours into it
     if (lm && rm && lm->vaultId != rm->vaultId)
         throw VaultMismatch("the host holds a different vault (vault_id " + rm->vaultId + ")");
+    int format = lm ? lm->v : 0;  // of the local vault after this step: how pulled records are checked
     if (lm && (!rm || metaWins(*lm, *rm))) {
         remote.putMeta(*lm, rm ? rm->rev : 0);  // on a CAS race, the next sync retries
     } else if (rm && (!lm || metaWins(*rm, *lm))) {
-        localChanged |= local.putMeta(*rm, lm ? lm->rev : 0);
+        if (vaultKey && !metaAcceptable(*rm, lm, *vaultKey)) {
+            std::cerr << "host " << hostId.substr(0, 8) << " holds a forged vault meta (rev " << rm->rev
+                      << "): putting ours back\n";
+            if (!lm)
+                return false;  // nothing of ours to put back, and nothing to check records against
+            remote.putMeta(*lm, rm->rev);
+        } else {
+            localChanged |= local.putMeta(*rm, lm ? lm->rev : 0);
+            format = rm->v;
+        }
     }
 
     // 2. push, 3. pull
@@ -141,8 +164,18 @@ bool syncStores(IVaultStore& local, IVaultStore& remote, const std::string& stat
         theirs = remote.changesAfter(0);
         mine = local.changesAfter(0);
     }
-    push(remote, mine.entries);
+    putInBatches(remote, mine.entries);
 
+    if (vaultKey && format >= 2) {  // keyed: only records a key holder made reach the local store
+        std::vector<EntryRecord> genuine;
+        for (EntryRecord& e : theirs.entries) {
+            if (vaultformat::entryVerifies(*vaultKey, e, format))
+                genuine.push_back(std::move(e));
+            else if (forged)
+                forged->push_back(std::move(e));
+        }
+        theirs.entries = std::move(genuine);
+    }
     if (!theirs.entries.empty()) {
         local.putEntries(theirs.entries);
         localChanged = true;

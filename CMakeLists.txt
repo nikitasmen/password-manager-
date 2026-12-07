@@ -209,7 +209,8 @@ link_common(base64_test)
 
 # --- Vault tests (protocol vectors + sync) ---
 add_executable(vault_test tests/vault_test.cpp ${VAULT_SOURCES} src/core/base64.cpp src/crypto/cipher_context_raii.cpp)
-target_compile_definitions(vault_test PRIVATE VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_vectors.json")
+target_compile_definitions(vault_test PRIVATE VECTORS_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_vectors.json"
+                                                VECTORS_V2_PATH="${CMAKE_CURRENT_SOURCE_DIR}/tests/protocol_vectors_v2.json")
 link_common(vault_test)
 
 # --- Linting targets ---
